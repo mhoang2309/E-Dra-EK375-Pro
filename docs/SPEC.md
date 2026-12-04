@@ -405,21 +405,39 @@ Implementation: `0x42D960`.
 00 04 F5 ... 00 <3|9> ...           ; byte 8 = 3 or 9
 ```
 
-`0x4572B0` sends the command, then reads a response through IOCTL
-`0x000B0192`. The response is read in up to 9 chunks of 64 bytes (576 bytes
-total, 144 4-byte records).
+`0x4572B0(buf, variant, device)`:
 
-Full-size response record (4 bytes):
+1. `SetFeature` of the 65-byte request (`00 04 F5 .. byte[8]=3|9`).
+2. **One status GET** (IOCTL `0x000B0192`, retried up to 10 times, 10 ms apart).
+   It returns an echo of the request header (`04 F5 00 01 ...`, `data[3] == 1`
+   means "data ready"). This chunk is **not** payload; the original discards it.
+3. **Always 9** GET chunks of 64 bytes (3 ms apart, max 360 ms each), copied
+   back-to-back into the 576-byte buffer. The variant does not change the chunk count.
 
-```text
-[?] [B] [G] [R]
-```
+The earlier implementation treated the status echo as payload chunk 0, which is
+why records 0..2 looked like the request.
 
-`0x42D960` reads bytes `record+1`, `record+2`, `record+3` as B, G, R and
-reconstructs `0xRRGGBB`. Small variant response is one byte per key
-(brightness), expanded to gray RGB.
+Hardware findings (cable keyboard, 2026-12-04): the status chunk is
+`04 F5 00 01 ...` when ready and `04 F5 00 FF ...` when the device is not ready.
+The original waits `Sleep(3)` before and `Sleep(10)` after the SetFeature and does
+not poll; it then sends `0x02` (end of transaction) after every read. Without that
+`0x02` the status stays `FF` for about 2 s after a read (measured: 5 successful
+reads in 10 s, 0.5 reads/s). In the payload byte 0 of record `i` is `i` itself
+(`payload[4*i] == i`, 16 records per chunk, record 0 is `00 xx xx xx`), so bytes
+1..3 are the colour triple. The values change over time (live effect output, 47 to
+68 of 81 keys differ between consecutive reads), i.e. `0xF5` returns the live state.
 
-After reading, send `0x02` commit.
+Full-size response (variant 9): the record for a key is the 4 bytes at
+`payload[light_index * 4]` where `light_index` is `PhysicalKey::index` in
+`src/keymap.rs` (1..121 with gaps, record 0 unused). `0x42D960` builds the key
+colour `dword = b3<<16 | b2<<8 | b1` (`record+1..+3`) and stores it at key item
+`+0x30`, the same location from which `0x20` uploads `[index, +0x30, +0x31, +0x32]`
+(**Inferred**: `record = [?][R][G][B]`; the older note said B,G,R and is
+unverified; byte 0 is ignored by the original). Variant 3: one byte per key at
+`payload[light_index]`, `g = v*255 >> 8`, shown as grey.
+
+Implemented as `ek375::device::decode_key_colors`. After reading the original
+sends `0x02` (commit).
 
 ## 6. Key-action encoding
 
