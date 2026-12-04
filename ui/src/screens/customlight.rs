@@ -22,9 +22,9 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     let mut st: State = ui
         .ctx()
         .data_mut(|d| d.get_temp::<State>(id))
-        .unwrap_or_else(|| State { common: Common::new(), mode: 0, random: false, speed: 15.0 });
-    let _kbv = keyboard::show(ui, s);
-    crate::widgets::key_colors::paint(ui, s, crate::widgets::key_colors::Legend::Grey(0));
+        .unwrap_or_else(|| State { common: Common::new(ek375::perkey::Kind::PerKey), mode: 0, random: false, speed: 15.0 });
+    let view = keyboard::show(ui, s);
+    customlightmode::canvas(ui, s, &mut st.common, &view);
     customlightmode::editor(ui, s, id, &mut st.common, 671.0);
     let p = ui.painter().clone();
     let bd = Backdrop::Panel(51);

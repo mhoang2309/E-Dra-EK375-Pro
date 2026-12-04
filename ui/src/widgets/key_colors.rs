@@ -102,6 +102,18 @@ pub const KEYS: [(i32, i32, i32, i32, [u8; 3]); 81] = [
     (698,196,28,30,[0x0b,0x42,0xee]),
 ];
 
+/// Key under `p` (keyboard-image coordinates, see `KeyboardView::to_image`), as an index into
+/// [`KEYS`] / `ek375::keymap::PHYSICAL_KEYS`.
+pub fn hit_key(p: Pos2) -> Option<usize> {
+    KEYS.iter().position(|&(x, y, w, h, _)| p.x >= x as f32 && p.x < (x + w) as f32 && p.y >= y as f32 && p.y < (y + h) as f32)
+}
+
+/// Rect of key `k` in keyboard-image coordinates.
+pub fn key_rect(k: usize) -> eframe::egui::Rect {
+    let (x, y, w, h, _) = KEYS[k];
+    eframe::egui::Rect::from_min_size(Pos2::new(x as f32, y as f32), eframe::egui::vec2(w as f32, h as f32))
+}
+
 /// Darkest legend pixel of the plain keyboard render (what `Legend` colours replace).
 const DARK: [i32; 3] = [9, 10, 12];
 

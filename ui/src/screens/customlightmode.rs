@@ -1,13 +1,23 @@
 //! Custom Lighting Mode screen (reference: docs/ref-screens/06_customlightmode.png).
 //! Also hosts [`editor`], the part shared with the Custom Lighting screen (07).
+//!
+//! Per-key colours: click keys on the render to select them (multi-select; the checkboxes select
+//! all / digits / WASD), pick a colour on the wheel or a swatch to paint the selected keys,
+//! "Đặt lại" clears, "Ứng dụng" submits through `device_hook_perkey` (screen 06 = `0x23` table,
+//! screen 07 = `0x20` table, also submitted live while painting). Profiles are local JSON files.
+use super::device_hook_perkey;
+use super::profiles;
 use crate::gditext;
 use super::Shared;
 use crate::strings::kb;
 use crate::theme;
 use crate::widgets::color_panel::{self, ColorPanel};
+use crate::widgets::key_colors;
 use crate::widgets::skin::{self, Backdrop};
-use crate::widgets::keyboard;
-use eframe::egui::{pos2, vec2, Align2, Color32, Id, Rect, Sense, Ui};
+use crate::widgets::keyboard::{self, KeyboardView};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, Ui};
+use ek375::keymap::PHYSICAL_KEYS;
+use ek375::perkey::{Action, KeyColors, Kind, Request, KEY_COUNT};
 
 #[derive(Clone)]
 pub(crate) struct Common {
@@ -15,11 +25,173 @@ pub(crate) struct Common {
     marker: (f32, f32),
     show: bool,
     checks: [bool; 3],
+    kind: Kind,
+    sel: [bool; KEY_COUNT],
+    colors: KeyColors,
+    profiles: Vec<String>,
+    cur: Option<usize>,
+    rename: Option<String>,
+    loaded: bool,
 }
 
 impl Common {
-    pub(crate) fn new() -> Self {
-        Self { rgb: [255, 0, 0], marker: (494.0, 475.0), show: false, checks: [false; 3] }
+    pub(crate) fn new(kind: Kind) -> Self {
+        Self {
+            rgb: [255, 0, 0],
+            marker: (494.0, 475.0),
+            show: false,
+            checks: [false; 3],
+            kind,
+            sel: [false; KEY_COUNT],
+            colors: [None; KEY_COUNT],
+            profiles: Vec::new(),
+            cur: None,
+            rename: None,
+            loaded: false,
+        }
+    }
+
+    fn dir(&self) -> &'static str {
+        match self.kind {
+            Kind::CustomTable => "customlightmode",
+            Kind::PerKey => "customlight",
+        }
+    }
+
+    /// The request this screen's state turns into (what Apply / live painting submit).
+    pub(crate) fn request(&self, action: Action) -> Request {
+        Request { kind: self.kind, action, colors: self.colors }
+    }
+
+    fn group(&self, i: usize) -> impl Fn(usize) -> bool {
+        move |k: usize| {
+            let n = PHYSICAL_KEYS[k].name;
+            match i {
+                0 => true,
+                1 => n.len() == 1 && n.as_bytes()[0].is_ascii_digit(),
+                _ => matches!(n, "W" | "A" | "S" | "D"),
+            }
+        }
+    }
+
+    fn sync_checks(&mut self) {
+        for i in 0..3 {
+            let g = self.group(i);
+            self.checks[i] = (0..KEY_COUNT).filter(|&k| g(k)).all(|k| self.sel[k]);
+        }
+    }
+
+    fn save_current(&self) {
+        if let Some(n) = self.cur.and_then(|i| self.profiles.get(i)) {
+            profiles::save(self.dir(), n, &self.colors);
+        }
+    }
+}
+
+/// Keyboard render part of both screens: key picking, painted legend colours, selection outline.
+pub(crate) fn canvas(ui: &mut Ui, s: &Shared, st: &mut Common, view: &KeyboardView) {
+    if view.response.clicked() {
+        if let Some(k) = view.response.interact_pointer_pos().and_then(|p| key_colors::hit_key(view.to_image(p))) {
+            st.sel[k] = !st.sel[k];
+            st.sync_checks();
+        }
+    }
+    if st.colors.iter().any(|c| c.is_some()) {
+        let cols: Vec<[u8; 3]> = st.colors.iter().map(|c| c.unwrap_or([0, 0, 0])).collect();
+        key_colors::paint_colors(ui, s, &cols);
+    } else {
+        key_colors::paint(ui, s, key_colors::Legend::Grey(0));
+    }
+    for k in (0..KEY_COUNT).filter(|&k| st.sel[k]) {
+        let r = view.rect_to_screen(key_colors::key_rect(k)).expand(1.0);
+        ui.painter().rect_stroke(r, 3.0, Stroke::new(2.0_f32, Color32::WHITE));
+    }
+}
+
+fn profile_list(ui: &mut Ui, s: &Shared, id: Id, st: &mut Common) {
+    let p = ui.painter().clone();
+    let mut pick = None;
+    for (i, name) in st.profiles.iter().enumerate().take(8) {
+        let r = Rect::from_min_size(pos2(71.0, 105.0 + 30.0 * i as f32), vec2(219.0, 28.0));
+        let resp = ui.interact(r, id.with(("prof", i)), Sense::click());
+        let fill = if st.cur == Some(i) { Some(Color32::from_gray(0x33)) } else if s.hovered(&resp) { Some(Color32::from_gray(0x2A)) } else { None };
+        let bd = match fill {
+            Some(f) => {
+                p.rect_filled(r, 0.0, f);
+                Backdrop::flat(f)
+            }
+            None => Backdrop::Bkg,
+        };
+        gditext::text(&p, pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, name, theme::regular(16.0), Color32::WHITE, bd);
+        if resp.clicked() {
+            pick = Some(i);
+        }
+    }
+    if let Some(i) = pick {
+        if let Some(c) = profiles::load(st.dir(), &st.profiles[i]) {
+            st.colors = c;
+        }
+        st.cur = Some(i);
+    }
+}
+
+fn toolbar_action(st: &mut Common, i: usize) {
+    let dir = st.dir();
+    match i {
+        0 => {
+            let name = profiles::fresh_name(dir);
+            st.colors = [None; KEY_COUNT];
+            profiles::save(dir, &name, &st.colors);
+            st.profiles = profiles::list(dir);
+            st.cur = st.profiles.iter().position(|n| *n == name);
+        }
+        1 => {
+            if let Some(n) = st.cur.and_then(|i| st.profiles.get(i)).cloned() {
+                profiles::delete(dir, &n);
+                st.profiles = profiles::list(dir);
+                st.cur = None;
+            }
+        }
+        2 => st.rename = st.cur.and_then(|i| st.profiles.get(i)).cloned(),
+        3 => {
+            let added = profiles::import_all(dir);
+            st.profiles = profiles::list(dir);
+            if let Some(n) = added.last() {
+                st.cur = st.profiles.iter().position(|x| x == n);
+                if let Some(c) = profiles::load(dir, n) {
+                    st.colors = c;
+                }
+            }
+        }
+        _ => {
+            if let Some(n) = st.cur.and_then(|i| st.profiles.get(i)) {
+                let path = profiles::export(dir, n, &st.colors);
+                eprintln!("[profiles] exported to {}", path.display());
+            }
+        }
+    }
+}
+
+fn rename_window(ctx: &egui::Context, st: &mut Common) {
+    let Some(mut text) = st.rename.take() else { return };
+    let (mut ok, mut cancel) = (false, false);
+    egui::Window::new("rename_profile").title_bar(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let r = ui.text_edit_singleline(&mut text);
+        r.request_focus();
+        ui.horizontal(|ui| {
+            ok = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+            cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+    });
+    if ok {
+        if let Some(old) = st.cur.and_then(|i| st.profiles.get(i)).cloned() {
+            if let Some(new) = profiles::rename(st.dir(), &old, &text) {
+                st.profiles = profiles::list(st.dir());
+                st.cur = st.profiles.iter().position(|n| *n == new);
+            }
+        }
+    } else if !cancel {
+        st.rename = Some(text);
     }
 }
 
@@ -28,17 +200,30 @@ impl Common {
 /// `buttons_y` is the top of the Reset / Apply buttons.
 pub(crate) fn editor(ui: &mut Ui, s: &mut Shared, id: Id, st: &mut Common, buttons_y: f32) {
     let p = ui.painter().clone();
+    if !st.loaded {
+        st.profiles = profiles::list(st.dir());
+        st.loaded = true;
+    }
+    let before = st.colors;
     // The chrome paints its grey panel over y 60..719; the toolbar strip sits on the bare background.
     skin::restore_bkg(&p, &s.assets, Rect::from_min_max(pos2(71.0, 60.0), pos2(290.0, 95.0)));
-    skin::profile_toolbar(ui, s, pos2(91.0, 65.0), Backdrop::Bkg);
+    if let Some(i) = skin::profile_toolbar(ui, s, pos2(91.0, 65.0), Backdrop::Bkg) {
+        toolbar_action(st, i);
+    }
+    profile_list(ui, s, id, st);
 
-    // Checkboxes (disabled look: no profile selected).
+    // Checkboxes: select all / digits / WASD.
     let labels = [(kb(285), 400.0, 430.0), (kb(286), 530.0, 559.0), ("WASD".to_owned(), 630.0, 659.0)];
     for (i, (label, x, tx)) in labels.iter().enumerate() {
         let tl = pos2(*x, 96.0);
         let resp = ui.interact(Rect::from_min_size(tl, vec2(18.0, 18.0)), id.with(("chk", i)), Sense::click());
         if resp.clicked() {
-            st.checks[i] = !st.checks[i];
+            let on = !st.checks[i];
+            let g = st.group(i);
+            for k in (0..KEY_COUNT).filter(|&k| g(k)) {
+                st.sel[k] = on;
+            }
+            st.sync_checks();
         }
         let frame = if st.checks[i] { 7 } else { 3 };
         let tex = skin::sprite(ui.ctx(), &s.assets, "btn_checkbox", skin::skin!("btn_checkbox.png"), 18, frame, (tl.x as i32, tl.y as i32), Backdrop::Bkg);
@@ -48,11 +233,17 @@ pub(crate) fn editor(ui: &mut Ui, s: &mut Shared, id: Id, st: &mut Common, butto
 
     // Bottom panel with the colour block.
     s.tint(&p, color_panel::PANEL, 51);
+    let (rgb0, marker0) = (st.rgb, st.marker);
     let mut cp = ColorPanel::new(st.rgb, pos2(st.marker.0, st.marker.1), st.show);
     color_panel::show(ui, s, &mut cp, 0.0);
     st.rgb = cp.wheel.rgb;
     st.marker = (cp.wheel.marker.x, cp.wheel.marker.y);
     st.show = cp.show_values;
+    if (st.rgb, st.marker) != (rgb0, marker0) {
+        for k in (0..KEY_COUNT).filter(|&k| st.sel[k]) {
+            st.colors[k] = Some(st.rgb);
+        }
+    }
 
     // Reset / Apply.
     for (i, label) in [kb(360), kb(60)].iter().enumerate() {
@@ -62,14 +253,35 @@ pub(crate) fn editor(ui: &mut Ui, s: &mut Shared, id: Id, st: &mut Common, butto
         p.rect_filled(r, 3.0, Color32::from_gray(0x54));
         p.rect_filled(r.shrink(1.0), 2.0, fill);
         gditext::text(&p, r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, label, theme::semibold(16.0), Color32::from_gray(0x80), Backdrop::flat(fill));
+        if resp.clicked() {
+            if i == 0 {
+                st.colors = [None; KEY_COUNT];
+                st.sel = [false; KEY_COUNT];
+                st.sync_checks();
+                st.save_current();
+                device_hook_perkey::submit(&st.request(Action::Reset));
+            } else {
+                st.save_current();
+                device_hook_perkey::submit(&st.request(Action::Apply));
+            }
+        }
     }
+
+    // Painting changed the table: keep the profile file current; screen 07 also uploads live.
+    if st.colors != before {
+        st.save_current();
+        if st.kind == Kind::PerKey {
+            device_hook_perkey::submit(&st.request(Action::Live));
+        }
+    }
+    rename_window(ui.ctx(), st);
 }
 
 pub fn show(ui: &mut Ui, s: &mut Shared) {
     let id = Id::new("screen_customlightmode");
-    let mut st: Common = ui.ctx().data_mut(|d| d.get_temp::<Common>(id)).unwrap_or_else(Common::new);
-    let _kbv = keyboard::show(ui, s);
-    crate::widgets::key_colors::paint(ui, s, crate::widgets::key_colors::Legend::Grey(0));
+    let mut st: Common = ui.ctx().data_mut(|d| d.get_temp::<Common>(id)).unwrap_or_else(|| Common::new(Kind::CustomTable));
+    let view = keyboard::show(ui, s);
+    canvas(ui, s, &mut st, &view);
     editor(ui, s, id, &mut st, 661.0);
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
 }
