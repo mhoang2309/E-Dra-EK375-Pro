@@ -29,6 +29,7 @@ use crate::widgets::key_colors::KeyboardWidget;
 use eframe::egui;
 use ek375::device::{Device, DeviceError, DryRunTransport};
 use ek375::hid::HidTransport;
+use ek375::lighting::EffectConfig;
 use ek375::protocol::{SystemSettings, TimeFields};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -69,6 +70,8 @@ pub enum DeviceCmd {
     SyncTime(Option<TimeFields>),
     /// `0x17`: game mode / Alt+Tab / Alt+F4 / Windows key / response time.
     SystemSettings(SystemSettings),
+    /// `0x13`: lighting effect (begin, header, record, `0x02`, `0xF0`), `ek375::lighting`.
+    SetEffect(EffectConfig),
 }
 
 impl DeviceCmd {
@@ -76,13 +79,14 @@ impl DeviceCmd {
         match self {
             DeviceCmd::SyncTime(_) => "time sync (0x28)",
             DeviceCmd::SystemSettings(_) => "system settings (0x17)",
+            DeviceCmd::SetEffect(_) => "lighting effect (0x13)",
         }
     }
 
     /// Commands that must stay in dry-run regardless of the global switch.
     fn forces_dry_run(&self) -> bool {
         match self {
-            DeviceCmd::SyncTime(_) => false,
+            DeviceCmd::SyncTime(_) | DeviceCmd::SetEffect(_) => false,
             DeviceCmd::SystemSettings(_) => !SYSTEM_SETTINGS_REAL_SEND,
         }
     }
@@ -91,8 +95,39 @@ impl DeviceCmd {
         match self {
             DeviceCmd::SyncTime(t) => dev.sync_time(t.unwrap_or_else(local_time)),
             DeviceCmd::SystemSettings(s) => dev.apply_system_settings(s),
+            DeviceCmd::SetEffect(c) => dev.set_effect(c),
         }
     }
+}
+
+/// The one `0x17` record shared by screen 09 (game mode, keys, response time) and screen 04
+/// (`sleep_light`, record byte 6). Each screen edits only its own fields, then sends the whole
+/// record, so neither overwrites the other. Defaults match both screens' initial UI state.
+static SETTINGS: Mutex<SystemSettings> = Mutex::new(SystemSettings {
+    flag: 0,
+    game_mode: false,
+    disable_alt_tab: false,
+    disable_alt_f4: false,
+    disable_win: false,
+    layer_button: false,
+    sleep_light: 1,
+    response: 1,
+});
+
+/// Current shared settings record.
+pub fn settings() -> SystemSettings {
+    *SETTINGS.lock().unwrap()
+}
+
+/// Edit the shared `0x17` record and queue it (the service dry-runs it while
+/// `SYSTEM_SETTINGS_REAL_SEND` is off).
+pub fn send_settings(edit: impl FnOnce(&mut SystemSettings)) -> Option<u64> {
+    let snapshot = {
+        let mut s = SETTINGS.lock().unwrap();
+        edit(&mut s);
+        *s
+    };
+    send(DeviceCmd::SystemSettings(snapshot))
 }
 
 type Link = Device<DryRunTransport<HidTransport>>;
@@ -475,6 +510,52 @@ mod tests {
         assert_eq!(set_lines[1], "dry-run feature: 00 04 17 00 00 00 00 00 00 01 (+55 zero bytes)");
         assert!(set_lines[2].starts_with("dry-run feature: 00 00 01 01 00 01 00 00 00 03 00"));
         assert!(set_lines[2].ends_with("AA 55 "));
+    }
+
+    /// One effect change through the service's dry-run path (`cargo test set_effect -- --nocapture`).
+    #[test]
+    fn set_effect_dry_run_log() {
+        use ek375::lighting::{Direction, Effect};
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l = lines.clone();
+        let mut dev = Device::new(DryRunTransport::new(Null, true, move |kind, b| {
+            l.lock().unwrap().push(format!("dry-run {kind}: {}", hex(b)));
+        }));
+        let cfg = EffectConfig {
+            effect: Effect::Rolling,
+            random_color: false,
+            rgb: [0, 255, 0],
+            brightness: 4,
+            speed: 2,
+            direction: Direction::Left,
+        };
+        let cmd = DeviceCmd::SetEffect(cfg);
+        println!("dry-run {}: report sequence follows", cmd.name());
+        cmd.run(&mut dev).unwrap();
+        let got: Vec<String> = lines.lock().unwrap().drain(..).collect();
+        for s in &got {
+            println!("{s}");
+        }
+        assert_eq!(got.len(), 5);
+        assert_eq!(got[0], "dry-run feature: 00 04 18 00 (+61 zero bytes)");
+        assert_eq!(got[1], "dry-run feature: 00 04 13 00 00 00 00 00 00 01 (+55 zero bytes)");
+        assert!(got[2].starts_with("dry-run feature: 00 0B 00 FF 00 00 00 00 00 00 04 02 01 00 00 AA 55"));
+        assert_eq!(got[3], "dry-run feature: 00 04 02 00 (+61 zero bytes)");
+        assert_eq!(got[4], "dry-run feature: 00 04 F0 00 (+61 zero bytes)");
+        assert!(!cmd.forces_dry_run());
+    }
+
+    #[test]
+    fn shared_settings_keep_both_screens_fields() {
+        // Screen 04 sets the sleep index, screen 09 then edits its own fields: both survive.
+        let _ = send_settings(|s| s.sleep_light = 3);
+        let _ = send_settings(|s| {
+            s.game_mode = true;
+            s.response = 4;
+        });
+        let s = settings();
+        assert_eq!((s.sleep_light, s.game_mode, s.response), (3, true, 4));
+        assert_eq!(s.data().unwrap()[6], 3);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+#[allow(deprecated)]
 use crate::protocol::{
     feature_reports, output_report, Command, CommandReport, LightingEffect, ProtocolError,
     SystemSettings, TimeFields,
@@ -107,11 +108,24 @@ impl<T: Transport> Device<T> {
         self.finalize()
     }
 
+    #[deprecated(note = "use Device::set_effect (ek375::lighting, matches the vendor builder 0x42D290)")]
+    #[allow(deprecated)]
     pub fn set_lighting_effect(&mut self, effect: &LightingEffect) -> Result<(), DeviceError> {
         self.command(Command::LightingEffect, &args_with(8, 1))?;
         self.feature_data(&effect.data())?;
         self.commit()?;
         self.finalize()
+    }
+
+    /// `0x42D290`: begin, `0x13` header, effect record, `0x02`, `0xF0` (see `crate::lighting`).
+    pub fn set_effect(&mut self, config: &crate::lighting::EffectConfig) -> Result<(), DeviceError> {
+        let reports = config
+            .reports()
+            .map_err(|_| DeviceError::InvalidValue("brightness/speed must be 0..=5"))?;
+        for report in &reports {
+            self.transport.write_feature(report)?;
+        }
+        Ok(())
     }
 
     pub fn upload_custom_colors(&mut self, table: &[u8], variant: u8) -> Result<(), DeviceError> {

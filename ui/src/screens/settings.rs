@@ -330,16 +330,14 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     if last != Some(now) {
         ui.data_mut(|d| d.insert_temp(ui.id().with("sent_settings"), now));
         if last.is_some() && !s.frozen {
-            crate::live::send(crate::live::DeviceCmd::SystemSettings(ek375::protocol::SystemSettings {
-                flag: 0,
-                game_mode: row_on[0],
-                disable_alt_tab: row_on[1],
-                disable_alt_f4: row_on[2],
-                disable_win: row_on[3],
-                layer_button: false,
-                sleep_light: 0,
-                response: now.1,
-            }));
+            // Shared record: `sleep_light` is owned by screen 04 and kept as it set it.
+            crate::live::send_settings(|st| {
+                st.game_mode = row_on[0];
+                st.disable_alt_tab = row_on[1];
+                st.disable_alt_f4 = row_on[2];
+                st.disable_win = row_on[3];
+                st.response = now.1;
+            });
         }
     }
 }

@@ -8,10 +8,13 @@
 pub mod customkey;
 pub mod customlight;
 pub mod customlightmode;
+pub mod device_hook_lighting;
+pub mod device_hook_perkey;
 pub mod lcd;
 pub mod light;
 pub mod macros;
 pub mod music;
+pub mod profiles;
 pub mod settings;
 pub mod splash;
 

@@ -130,12 +130,16 @@ impl KeyEntry {
     }
 }
 
+/// Wrong layout (seven contiguous parameters at `data[1..8]`) and no `0x18` begin; the original
+/// builder (`0x42D290`) is implemented in [`crate::lighting`].
+#[deprecated(note = "use ek375::lighting::EffectConfig (matches the vendor builder 0x42D290)")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LightingEffect {
     pub mode: u8,
     pub params: [u8; 7],
 }
 
+#[allow(deprecated)]
 impl LightingEffect {
     pub fn data(&self) -> [u8; MAX_FEATURE_PAYLOAD] {
         let mut data = [0u8; MAX_FEATURE_PAYLOAD];
@@ -286,6 +290,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn effect_marker_is_at_offset_fourteen() {
         let effect = LightingEffect {
             mode: 1,
