@@ -1,0 +1,11 @@
+/target
+/ui/target
+
+# Vendor installer (E-Dra proprietary files) - copy locally, never commit
+/E-Dra EK375Pro Driver/
+
+# Orchestration task specs (local only)
+/.orca-specs/
+
+__pycache__/
+*.pyc
