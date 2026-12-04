@@ -1,5 +1,5 @@
 //! EK375 Pro desktop UI: pixel-faithful reimplementation of the E-Dra driver app.
-//! No device I/O. Layout is absolute, in the original 1200x720 design pixels.
+//! Device I/O only with `--live` (read-only 0xF5 colour mirror on screen 04). Layout is absolute, in the original 1200x720 design pixels.
 //!
 //! Usage:
 //!   ek375-ui                                   run the app
@@ -13,6 +13,7 @@
 mod assets;
 mod chrome;
 mod gditext;
+mod live;
 mod screens;
 mod strings;
 mod theme;
@@ -42,16 +43,36 @@ struct App {
     started: bool,
     screen: Screen,
     shot: Option<Shot>,
+    /// Device link (only with `--live`).
+    live: Option<std::sync::Arc<live::Live>>,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, shot: Option<Shot>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, shot: Option<Shot>, live_hz: Option<u32>) -> Self {
         theme::install(&cc.egui_ctx);
         let (started, screen) = match shot.as_ref().map(|s| s.view) {
             Some(View::Screen(sc)) => (true, sc),
             _ => (false, Screen::CustomKey),
         };
-        Self { shared: Shared::new(&cc.egui_ctx, shot.is_some()), started, screen, shot }
+        let live = live_hz.map(|hz| live::Live::spawn(cc.egui_ctx.clone(), hz));
+        Self { shared: Shared::new(&cc.egui_ctx, shot.is_some()), started, screen, shot, live }
+    }
+
+    /// Small connection dot + label at the bottom-left; only drawn with `--live`.
+    fn live_indicator(&self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        let Some(live) = &self.live else { return };
+        let on = live.connected.load(Ordering::Relaxed);
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("live_ind")));
+        let col = if on { Color32::from_rgb(0x3c, 0xd0, 0x5a) } else { Color32::from_gray(0x80) };
+        p.circle_filled(egui::pos2(10.0, WIN_H - 10.0), 3.0, col);
+        p.text(
+            egui::pos2(18.0, WIN_H - 10.0),
+            egui::Align2::LEFT_CENTER,
+            if on { "Keyboard connected" } else { "No keyboard" },
+            egui::FontId::proportional(10.0),
+            Color32::from_gray(0xa0),
+        );
     }
 
     /// Screenshot driver: force 1 point = 1 pixel at exactly 1200x720, wait a few
@@ -67,7 +88,14 @@ impl App {
         }
         shot.frame += 1;
         let size_ok = ctx.pixels_per_point() == 1.0 && ctx.screen_rect().size() == vec2(WIN_W, WIN_H);
-        if !shot.requested && shot.frame > 6 && (size_ok || shot.frame > 60) {
+        // With --live, wait for the first colours (or give up after ~10 s).
+        // Also let ~30 reads accumulate so the run log shows a steady reads/s figure.
+        let waiting_live = self.live.as_ref().map_or(false, |l| {
+            (widgets::key_colors::KeyboardWidget::key_colors().is_none()
+                || l.reads.load(std::sync::atomic::Ordering::Relaxed) < 30)
+                && shot.frame < 900
+        });
+        if !shot.requested && shot.frame > 6 && !waiting_live && (size_ok || shot.frame > 60) {
             shot.requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
         }
@@ -120,6 +148,10 @@ impl eframe::App for App {
             Some(Nav::Go(s)) => self.screen = s,
             None => {}
         }
+        if let Some(live) = &self.live {
+            live.active.store(self.started && self.screen == Screen::LightEffect, std::sync::atomic::Ordering::Relaxed);
+            self.live_indicator(ctx);
+        }
     }
 }
 
@@ -140,6 +172,7 @@ fn parse_view(name: &str) -> Option<View> {
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut shot = None;
+    let mut live_hz: Option<u32> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -155,8 +188,13 @@ fn main() -> eframe::Result<()> {
                 shot = Some(Shot { view, out: PathBuf::from(&args[i + 2]), frame: 0, requested: false });
                 i += 2;
             }
+            "--live" => live_hz = Some(live_hz.unwrap_or(10)),
+            "--live-hz" if i + 1 < args.len() => {
+                live_hz = Some(args[i + 1].parse().unwrap_or(10));
+                i += 1;
+            }
             other => {
-                eprintln!("unknown argument {other:?}\nusage: ek375-ui [--lang LCID] [--screenshot <screen> <out.png>]");
+                eprintln!("unknown argument {other:?}\nusage: ek375-ui [--lang LCID] [--live] [--live-hz N] [--screenshot <screen> <out.png>]");
                 std::process::exit(2);
             }
         }
@@ -172,5 +210,5 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_position([20.0, 20.0]);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("EK375 Pro", options, Box::new(move |cc| Ok(Box::new(App::new(cc, shot)))))
+    eframe::run_native("EK375 Pro", options, Box::new(move |cc| Ok(Box::new(App::new(cc, shot, live_hz)))))
 }
