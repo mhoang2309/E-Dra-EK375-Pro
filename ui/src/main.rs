@@ -1,0 +1,176 @@
+//! EK375 Pro desktop UI: pixel-faithful reimplementation of the E-Dra driver app.
+//! No device I/O. Layout is absolute, in the original 1200x720 design pixels.
+//!
+//! Usage:
+//!   ek375-ui                                   run the app
+//!   ek375-ui --lang 1033                       start in another language (LCID)
+//!   ek375-ui --screenshot <screen> <out.png>   render one screen headlessly to a
+//!                                              1200x720 PNG and exit (see ui/tools/diff.py)
+//! `<screen>` is `splash` or one of 02_customkey, 03_macro, 04_light, 05_lcd,
+//! 06_customlightmode, 07_customlight, 08_music, 09_settings (a bare name or
+//! number prefix such as `customkey` / `02` also works).
+#![allow(dead_code)] // shared API (assets, widgets, theme) is consumed by screens built later
+mod assets;
+mod chrome;
+mod gditext;
+mod screens;
+mod strings;
+mod theme;
+mod widgets;
+
+use chrome::{Nav, WIN_H, WIN_W};
+use eframe::egui::{self, vec2, Color32, Frame};
+use screens::{Screen, Shared};
+use std::path::PathBuf;
+
+/// What a `--screenshot` run renders.
+#[derive(Clone, Copy)]
+enum View {
+    Splash,
+    Screen(Screen),
+}
+
+struct Shot {
+    view: View,
+    out: PathBuf,
+    frame: u32,
+    requested: bool,
+}
+
+struct App {
+    shared: Shared,
+    started: bool,
+    screen: Screen,
+    shot: Option<Shot>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, shot: Option<Shot>) -> Self {
+        theme::install(&cc.egui_ctx);
+        let (started, screen) = match shot.as_ref().map(|s| s.view) {
+            Some(View::Screen(sc)) => (true, sc),
+            _ => (false, Screen::CustomKey),
+        };
+        Self { shared: Shared::new(&cc.egui_ctx, shot.is_some()), started, screen, shot }
+    }
+
+    /// Screenshot driver: force 1 point = 1 pixel at exactly 1200x720, wait a few
+    /// frames for textures, capture, write the PNG, quit.
+    fn drive_shot(&mut self, ctx: &egui::Context) {
+        let Some(shot) = self.shot.as_mut() else { return };
+        ctx.request_repaint();
+        if shot.frame == 0 {
+            let native = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
+            ctx.set_zoom_factor(1.0 / native);
+        } else if shot.frame == 1 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(WIN_W, WIN_H)));
+        }
+        shot.frame += 1;
+        let size_ok = ctx.pixels_per_point() == 1.0 && ctx.screen_rect().size() == vec2(WIN_W, WIN_H);
+        if !shot.requested && shot.frame > 6 && (size_ok || shot.frame > 60) {
+            shot.requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        }
+        let image = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = image {
+            let [w, h] = img.size;
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            for p in &img.pixels {
+                rgb.extend_from_slice(&[p.r(), p.g(), p.b()]);
+            }
+            let res = image::save_buffer(&shot.out, &rgb, w as u32, h as u32, image::ColorType::Rgb8);
+            match res {
+                Ok(()) => println!("screenshot {}x{} -> {}", w, h, shot.out.display()),
+                Err(e) => eprintln!("cannot write {}: {e}", shot.out.display()),
+            }
+            if (w, h) != (WIN_W as usize, WIN_H as usize) {
+                eprintln!("warning: expected {}x{}", WIN_W, WIN_H);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drive_shot(ctx);
+        // Ctrl+L cycles the UI language.
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::L)) {
+            let langs = strings::LANGUAGES;
+            let cur = langs.iter().position(|&(id, _)| id == strings::language()).unwrap_or(0);
+            strings::set_language(langs[(cur + 1) % langs.len()].0);
+        }
+        let mut nav = None;
+        egui::CentralPanel::default().frame(Frame::none().fill(Color32::BLACK)).show(ctx, |ui| {
+            if self.started {
+                nav = chrome::main_view(ui, &self.shared, self.screen);
+                screens::show(self.screen, ui, &mut self.shared);
+            } else if screens::splash::show(ui, &mut self.shared) {
+                self.started = true;
+                self.screen = Screen::CustomKey;
+            }
+        });
+        match nav {
+            Some(Nav::Home) => self.started = false,
+            Some(Nav::Go(s)) => self.screen = s,
+            None => {}
+        }
+    }
+}
+
+fn parse_view(name: &str) -> Option<View> {
+    let n = name.to_ascii_lowercase();
+    if n == "splash" || n.starts_with("00") {
+        return Some(View::Splash);
+    }
+    Screen::ALL
+        .iter()
+        .find(|s| {
+            let r = s.ref_name();
+            r == n || r.starts_with(&n) || r.split('_').nth(1) == Some(n.as_str())
+        })
+        .map(|&s| View::Screen(s))
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut shot = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lang" if i + 1 < args.len() => {
+                strings::set_language(args[i + 1].parse().unwrap_or(strings::VIETNAMESE));
+                i += 1;
+            }
+            "--screenshot" if i + 2 < args.len() => {
+                let Some(view) = parse_view(&args[i + 1]) else {
+                    eprintln!("unknown screen {:?}", args[i + 1]);
+                    std::process::exit(2);
+                };
+                shot = Some(Shot { view, out: PathBuf::from(&args[i + 2]), frame: 0, requested: false });
+                i += 2;
+            }
+            other => {
+                eprintln!("unknown argument {other:?}\nusage: ek375-ui [--lang LCID] [--screenshot <screen> <out.png>]");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([WIN_W, WIN_H])
+        .with_decorations(false)
+        .with_title(strings::app_title());
+    if shot.is_none() {
+        viewport = viewport.with_resizable(false);
+    } else {
+        viewport = viewport.with_position([20.0, 20.0]);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native("EK375 Pro", options, Box::new(move |cc| Ok(Box::new(App::new(cc, shot)))))
+}
