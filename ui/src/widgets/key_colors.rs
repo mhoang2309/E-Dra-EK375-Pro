@@ -5,7 +5,8 @@
 use super::skin::{self, Backdrop};
 use crate::assets::KEYBOARD_POS;
 use crate::screens::Shared;
-use eframe::egui::{Pos2, TextureHandle, Ui};
+use eframe::egui::{Color32, ColorImage, Pos2, TextureHandle, Ui};
+use std::sync::Arc;
 
 /// How legends are coloured.
 #[derive(Clone, Copy)]
@@ -104,15 +105,21 @@ pub const KEYS: [(i32, i32, i32, i32, [u8; 3]); 81] = [
 /// Darkest legend pixel of the plain keyboard render (what `Legend` colours replace).
 const DARK: [i32; 3] = [9, 10, 12];
 
-fn build(ui: &Ui, s: &Shared, mode: Legend, name: &str) -> TextureHandle {
+/// Per-key legend coverage computed once from the keyboard render, so recolouring (static
+/// legends or live colours) is a cheap pixel blend without decoding the PNG again.
+struct Prepared {
+    base: ColorImage,
+    /// Per key (same order as `KEYS`): (pixel index, legend coverage 0.3..=1).
+    keys: Vec<Vec<(usize, f32)>>,
+}
+
+fn prepare(s: &Shared) -> Prepared {
     let img = skin::decode(skin::skin!("keyboard/img_keyboard_k870T.png"));
-    let mut out = skin::blend_crop(&s.assets, &img, (0, 0, img.width(), img.height()), (KEYBOARD_POS.x as i32, KEYBOARD_POS.y as i32), Backdrop::Bkg);
+    let out = skin::blend_crop(&s.assets, &img, (0, 0, img.width(), img.height()), (KEYBOARD_POS.x as i32, KEYBOARD_POS.y as i32), Backdrop::Bkg);
     let w = img.width() as i32;
-    for &(kx, ky, kw, kh, eff) in KEYS.iter() {
-        let c = match mode {
-            Legend::Grey(g) => [g, g, g],
-            Legend::Effect => eff,
-        };
+    let mut keys = Vec::with_capacity(KEYS.len());
+    for &(kx, ky, kw, kh, _) in KEYS.iter() {
+        let mut cover = Vec::new();
         let (y0, y1, x0, x1) = (ky.max(0), (ky + kh).min(img.height() as i32), kx.max(0), (kx + kw).min(w));
         // Cap colour of this key: mean of its clearly blue-ish bright pixels.
         let (mut sum, mut n) = ([0f32; 3], 0f32);
@@ -127,41 +134,126 @@ fn build(ui: &Ui, s: &Shared, mode: Legend, name: &str) -> TextureHandle {
                 }
             }
         }
-        if n < 20.0 {
-            continue;
-        }
-        let cap = [sum[0] / n, sum[1] / n, sum[2] / n];
-        let dir = [cap[0] - DARK[0] as f32, cap[1] - DARK[1] as f32, cap[2] - DARK[2] as f32];
-        let norm2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let px = &mut out.pixels[(y * w + x) as usize];
-                let (r, g, b) = (px.r() as i32, px.g() as i32, px.b() as i32);
-                // Least-squares coverage of the dark legend over the cap colour.
-                let a = ((cap[0] - r as f32) * dir[0] + (cap[1] - g as f32) * dir[1] + (cap[2] - b as f32) * dir[2]) / norm2;
-                // Pixels far from the cap<->legend line (bevels, shadows) are left alone.
-                let e = [cap[0] - dir[0] * a - r as f32, cap[1] - dir[1] * a - g as f32, cap[2] - dir[2] * a - b as f32];
-                if (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt() > 14.0 {
-                    continue;
+        if n >= 20.0 {
+            let cap = [sum[0] / n, sum[1] / n, sum[2] / n];
+            let dir = [cap[0] - DARK[0] as f32, cap[1] - DARK[1] as f32, cap[2] - DARK[2] as f32];
+            let norm2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = (y * w + x) as usize;
+                    let px = out.pixels[idx];
+                    let (r, g, b) = (px.r() as f32, px.g() as f32, px.b() as f32);
+                    // Least-squares coverage of the dark legend over the cap colour.
+                    let a = ((cap[0] - r) * dir[0] + (cap[1] - g) * dir[1] + (cap[2] - b) * dir[2]) / norm2;
+                    // Pixels far from the cap<->legend line (bevels, shadows) are left alone.
+                    let e = [cap[0] - dir[0] * a - r, cap[1] - dir[1] * a - g, cap[2] - dir[2] * a - b];
+                    if (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt() > 14.0 {
+                        continue;
+                    }
+                    let alpha = a.clamp(0.0, 1.0);
+                    if alpha >= 0.3 {
+                        cover.push((idx, alpha));
+                    }
                 }
-                let alpha = a.clamp(0.0, 1.0);
-                if alpha < 0.3 {
-                    continue;
-                }
-                let f = |v: i32, d: i32, t: u8| (v as f32 + alpha * (t as i32 - d) as f32).round().clamp(0.0, 255.0) as u8;
-                *px = eframe::egui::Color32::from_rgb(f(r, DARK[0], c[0]), f(g, DARK[1], c[1]), f(b, DARK[2], c[2]));
             }
         }
+        keys.push(cover);
     }
-    skin::upload(ui.ctx(), name, out)
+    Prepared { base: out, keys }
+}
+
+fn prepared(ui: &Ui, s: &Shared) -> Arc<Prepared> {
+    let id = eframe::egui::Id::new("kbd_legend_prepared");
+    if let Some(p) = ui.ctx().data(|d| d.get_temp::<Arc<Prepared>>(id)) {
+        return p;
+    }
+    let p = Arc::new(prepare(s));
+    ui.ctx().data_mut(|d| d.insert_temp(id, p.clone()));
+    p
+}
+
+/// Blend `colour(key)` into the legend pixels of every key.
+fn compose(p: &Prepared, colour: impl Fn(usize) -> [u8; 3]) -> ColorImage {
+    let mut out = p.base.clone();
+    for (k, cover) in p.keys.iter().enumerate() {
+        let c = colour(k);
+        for &(idx, alpha) in cover {
+            let px = out.pixels[idx];
+            let f = |v: u8, d: i32, t: u8| (v as f32 + alpha * (t as i32 - d) as f32).round().clamp(0.0, 255.0) as u8;
+            out.pixels[idx] = Color32::from_rgb(f(px.r(), DARK[0], c[0]), f(px.g(), DARK[1], c[1]), f(px.b(), DARK[2], c[2]));
+        }
+    }
+    out
+}
+
+fn build(ui: &Ui, s: &Shared, mode: Legend, name: &str) -> TextureHandle {
+    let p = prepared(ui, s);
+    let img = compose(&p, |k| match mode {
+        Legend::Grey(g) => [g, g, g],
+        Legend::Effect => KEYS[k].4,
+    });
+    skin::upload(ui.ctx(), name, img)
 }
 
 /// Repaint the keyboard render (already drawn by `keyboard::show`) with recoloured legends.
+/// `Legend::Effect` shows the live colours set through `KeyboardWidget::set_key_colors` when a
+/// device feeds them, otherwise the built-in snapshot.
 pub fn paint(ui: &mut Ui, s: &Shared, mode: Legend) {
+    if let (Legend::Effect, Some(colors)) = (mode, KeyboardWidget::key_colors()) {
+        paint_colors(ui, s, &colors);
+        return;
+    }
     let key = match mode {
         Legend::Grey(g) => format!("kbd_legend_grey{g}"),
         Legend::Effect => "kbd_legend_effect".to_owned(),
     };
     let tex = skin::cached(ui.ctx(), &key.clone(), || build(ui, s, mode, &key));
     skin::paint(ui.painter(), &tex, Pos2::new(KEYBOARD_POS.x, KEYBOARD_POS.y));
+}
+
+/// Paint legends with explicit per-key colours (`KEYS` order; missing keys are black). The
+/// texture is rebuilt only when the colours change.
+pub fn paint_colors(ui: &mut Ui, s: &Shared, colors: &[[u8; 3]]) {
+    let id = eframe::egui::Id::new("kbd_legend_live");
+    let cached: Option<(Vec<[u8; 3]>, TextureHandle)> = ui.ctx().data(|d| d.get_temp(id));
+    let tex = match cached {
+        Some((c, t)) if c == colors => t,
+        old => {
+            let img = compose(&prepared(ui, s), |k| colors.get(k).copied().unwrap_or([0, 0, 0]));
+            let t = match old {
+                Some((_, mut t)) => {
+                    t.set(img, eframe::egui::TextureOptions::NEAREST);
+                    t
+                }
+                None => skin::upload(ui.ctx(), "kbd_legend_live", img),
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(id, (colors.to_vec(), t.clone())));
+            t
+        }
+    };
+    skin::paint(ui.painter(), &tex, Pos2::new(KEYBOARD_POS.x, KEYBOARD_POS.y));
+}
+
+/// Entry point for a live colour source (e.g. the future `0xF5` readback worker): the colours
+/// are process-global so the I/O thread can push them without access to the egui context.
+pub struct KeyboardWidget;
+
+static LIVE: std::sync::Mutex<Option<Vec<[u8; 3]>>> = std::sync::Mutex::new(None);
+
+impl KeyboardWidget {
+    /// Show these per-key legend colours on the Light Effect keyboard (order of [`KEYS`]:
+    /// row by row as in `KeyboardLayout.xml`; shorter slices leave the rest black). Call
+    /// `egui::Context::request_repaint` afterwards if the UI is idle.
+    pub fn set_key_colors(colors: &[[u8; 3]]) {
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(colors.to_vec());
+    }
+
+    /// Return to the built-in preview (no device connected).
+    pub fn clear_key_colors() {
+        *LIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn key_colors() -> Option<Vec<[u8; 3]>> {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }

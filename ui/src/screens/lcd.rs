@@ -69,6 +69,36 @@ struct State {
     touched: bool,
     text: String,
     font_size: u32,
+    /// "Xem trước" tab active: the canvas plays the animation instead of showing `selected`.
+    preview: bool,
+    playing: bool,
+    /// First frame shown in the filmstrip (scrolls with the mouse wheel).
+    base: usize,
+    canvas: Playhead,
+    thumb: Playhead,
+}
+
+/// Position of a GIF player: current frame and the time (seconds) it is due to advance.
+#[derive(Clone, Copy, Default)]
+struct Playhead {
+    cur: usize,
+    next_at: f64,
+}
+
+impl Playhead {
+    /// Advance to `now`, honouring each frame's own delay; returns seconds until the next change.
+    fn step(&mut self, now: f64, delays: &[u32]) -> f64 {
+        let n = delays.len().max(1);
+        let dur = |i: usize| (delays.get(i).copied().unwrap_or(40).max(20) as f64) / 1000.0;
+        if self.next_at == 0.0 || now - self.next_at > 1.0 {
+            self.next_at = now + dur(self.cur);
+        }
+        while now >= self.next_at {
+            self.cur = (self.cur + 1) % n;
+            self.next_at += dur(self.cur);
+        }
+        self.next_at - now
+    }
 }
 
 fn load(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
@@ -78,7 +108,7 @@ fn load(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
 }
 
 fn load_tex(ctx: &egui::Context) -> Tex {
-    let gif = lcd_gif::decode(GIF, STRIP_FRAMES);
+    let gif = lcd_gif::decode(GIF, usize::MAX);
     let (mut frames, mut delays) = (Vec::new(), Vec::new());
     if let Some(g) = gif.filter(|g| !g.frames.is_empty()) {
         for (i, f) in g.frames.iter().enumerate() {
@@ -175,10 +205,29 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         touched: false,
         text: String::new(),
         font_size: 16,
+        preview: false,
+        playing: true,
+        base: 0,
+        canvas: Playhead::default(),
+        thumb: Playhead::default(),
     });
     let p = ui.painter().clone();
     let white = Color32::WHITE;
-    let frame0 = &tex.frames[0];
+    let nframes = tex.frames.len();
+    // Playback clocks. Screenshot mode stays on the static first frame.
+    let now = ctx.input(|i| i.time);
+    let mut wake = f64::MAX;
+    if !s.frozen {
+        wake = wake.min(st.thumb.step(now, &tex.delays));
+        if st.preview && st.playing {
+            wake = wake.min(st.canvas.step(now, &tex.delays));
+        } else {
+            st.canvas.next_at = 0.0;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wake.clamp(0.005, 1.0)));
+    }
+    let frame0 = &tex.frames[if s.frozen { 0 } else { st.thumb.cur.min(nframes - 1) }];
+    let frame_total = if s.frozen { FRAME_COUNT } else { nframes };
 
     // ---- Panels (grey overlays) --------------------------------------------------------
     // The chrome's panel runs to x=290; this screen's panel ends at 288.
@@ -201,7 +250,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     let card = Rect::from_min_size(pos2(85.0, 111.0), vec2(175.0, 131.0));
     img(&p, &tex.card_hover, card, None, white);
     img(&p, frame0, Rect::from_min_size(pos2(92.0, 119.0), vec2(160.0, 96.0)), None, white);
-    text(&p, pos2(168.0, 230.0), Align2::CENTER_CENTER, &format!("Số khung: {FRAME_COUNT}"), theme::regular(15.0), Color32::BLACK, Backdrop::Flat([244, 98, 0]));
+    text(&p, pos2(168.0, 230.0), Align2::CENTER_CENTER, &format!("Số khung: {frame_total}"), theme::regular(15.0), Color32::BLACK, Backdrop::Flat([244, 98, 0]));
 
     for (label, cx, hit) in [(kb(803), 106.0, Rect::from_min_max(pos2(71.0, 675.0), pos2(140.0, 719.0))), (kb(804), 175.0, Rect::from_min_max(pos2(142.0, 675.0), pos2(210.0, 719.0)))] {
         let r = ui.interact(hit, id.with(("lcdleft", cx as i32)), Sense::click());
@@ -224,16 +273,39 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     }
     img(&p, &tex.checkbox, cb, Some((if st.grid { 2 } else if s.hovered(&r) { 1 } else { 0 }, 8)), white);
     text(&p, pos2(479.0, 74.0), Align2::LEFT_CENTER, &kb(862), tb.clone(), white, Backdrop::Panel(PANEL_ALPHA));
-    text(&p, pos2(589.0, 75.0), Align2::CENTER_CENTER, &kb(808), theme::regular(16.5), ACCENT, Backdrop::Panel(PANEL_ALPHA));
+    let edit_hit = ui.interact(Rect::from_min_max(pos2(540.0, 62.0), pos2(640.0, 88.0)), id.with("tab_edit"), Sense::click());
+    let prev_hit = ui.interact(Rect::from_min_max(pos2(644.0, 62.0), pos2(760.0, 88.0)), id.with("tab_preview"), Sense::click());
+    if edit_hit.clicked() {
+        st.preview = false;
+    }
+    if prev_hit.clicked() {
+        st.preview = true;
+        st.playing = true;
+        st.canvas = Playhead { cur: st.selected, next_at: 0.0 };
+    }
+    text(&p, pos2(589.0, 75.0), Align2::CENTER_CENTER, &kb(808), theme::regular(16.5), if st.preview { white } else { ACCENT }, Backdrop::Panel(PANEL_ALPHA));
     p.line_segment([pos2(640.5, 66.0), pos2(640.5, 85.0)], Stroke::new(1.0, white));
-    text(&p, pos2(649.0, 75.0), Align2::LEFT_CENTER, &kb(809), tb, white, Backdrop::Panel(PANEL_ALPHA));
+    text(&p, pos2(649.0, 75.0), Align2::LEFT_CENTER, &kb(809), if st.preview { theme::regular(16.5) } else { tb }, if st.preview { ACCENT } else { white }, Backdrop::Panel(PANEL_ALPHA));
     img(&p, &tex.help, Rect::from_min_size(pos2(884.0, 65.0), vec2(21.0, 21.0)), None, white);
 
     // ---- Canvas -------------------------------------------------------------------------
-    let shown = &tex.frames[st.selected.min(tex.frames.len() - 1)];
+    let shown_idx = if st.preview { st.canvas.cur } else { st.selected }.min(nframes - 1);
+    let shown = &tex.frames[shown_idx];
     let ir = Rect::from_center_size(CANVAS.center(), vec2(160.0, 96.0));
     let ir = Rect::from_min_size(pos2(ir.min.x.round(), 258.0), ir.size());
     img(&p, shown, ir, None, white);
+    if st.preview {
+        // Click the canvas to pause / resume; a play triangle marks the paused state.
+        if ui.interact(CANVAS, id.with("canvas_play"), Sense::click()).clicked() {
+            st.playing = !st.playing;
+            st.canvas.next_at = 0.0;
+        }
+        if !st.playing {
+            let c = ir.center();
+            let tri = vec![c + vec2(-9.0, -13.0), c + vec2(-9.0, 13.0), c + vec2(14.0, 0.0)];
+            p.add(Shape::convex_polygon(tri, Color32::from_rgba_unmultiplied(255, 255, 255, 200), Stroke::NONE));
+        }
+    }
     if st.grid {
         let gs = Stroke::new(1.0, Color32::from_white_alpha(40));
         let mut x = ir.min.x;
@@ -251,13 +323,22 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     // ---- Filmstrip ----------------------------------------------------------------------
     let strip_clip = Rect::from_min_max(pos2(298.0, 523.0), pos2(928.0, 675.0));
     let sp = p.with_clip_rect(strip_clip);
+    if !s.frozen && ui.rect_contains_pointer(strip_clip) {
+        let dy = ctx.input(|i| i.raw_scroll_delta.y);
+        if dy != 0.0 {
+            let maxb = nframes.saturating_sub(ITEM_X.len());
+            st.base = if dy < 0.0 { (st.base + 1).min(maxb) } else { st.base.saturating_sub(1) };
+        }
+    }
     for (i, &x) in ITEM_X.iter().enumerate() {
-        let n = i.min(tex.frames.len() - 1);
-        let sel = i == st.selected;
+        // Screenshot mode keeps the reference layout (frames 0,1,2,2); live mode scrolls.
+        let n = if s.frozen { i.min(STRIP_FRAMES - 1) } else { (st.base + i).min(nframes - 1) };
+        let sel = if s.frozen { i == st.selected } else { n == st.selected };
         let rect = if sel { Rect::from_min_size(pos2(x, 540.0), vec2(184.0, 108.0)) } else { Rect::from_min_size(pos2(x, 540.0), vec2(182.0, 106.0)) };
         let r = ui.interact(rect.intersect(strip_clip), id.with(("item", i)), Sense::click());
-        if r.clicked() && i < STRIP_FRAMES {
-            st.selected = i;
+        if r.clicked() && (!s.frozen || i < STRIP_FRAMES) {
+            st.selected = n;
+            st.canvas = Playhead { cur: n, next_at: 0.0 };
         }
         img(&sp, if sel { &tex.item_hover } else { &tex.item_normal }, rect, None, white);
         let ir = Rect::from_min_size(pos2(rect.min.x + 11.0, 546.0), vec2(160.0, 96.0));

@@ -1,4 +1,4 @@
-//! Keyboard Settings screen (reference: docs/ref-screens/09_settings.png). Left column with
+﻿//! Keyboard Settings screen (reference: docs/ref-screens/09_settings.png). Left column with
 //! language / response-time dropdowns, auto-start checkbox and reset buttons; keyboard render
 //! with per-key coloured legends; bottom panel with four toggle rows.
 use crate::widgets::skin::Backdrop;
@@ -15,9 +15,9 @@ const BOX: Color32 = Color32::from_rgb(0x34, 0x34, 0x34);
 const BORDER: Color32 = Color32::from_rgb(0xCC, 0xCC, 0xCC);
 const BTN: Color32 = Color32::from_rgb(0x47, 0x45, 0x3F);
 
-/// Paint the per-key legend overlay. Off: with the heuristic mask (legend = brightest pixels
-/// of each key) the keyboard region scored lower than the plain render (96.4% vs 97.3%).
-const LEGEND_OVERLAY: bool = false;
+/// Paint the per-key legend overlay (key_colors least-squares mask tinted with `KEY_LEGENDS`).
+/// On: 09 scores 99.064% vs 99.044% plain (kbd region 97.35% vs 97.26%).
+const LEGEND_OVERLAY: bool = true;
 
 const KEYBOARD_PNG: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/skins/theme1/keyboard/img_keyboard_k870T.png");
 
@@ -277,9 +277,14 @@ fn checkbox(ui: &mut Ui, r: Rect, key: &str, default: bool) -> bool {
 
 pub fn show(ui: &mut Ui, s: &mut Shared) {
     let _kb = keyboard::show(ui, s);
-    let legend = legend_texture(ui, s);
     if LEGEND_OVERLAY {
-        paint_tex(ui.painter(), &legend, KEYBOARD_POS);
+        // Same legend coverage mask as the Light Effect screen, tinted with the colours sampled
+        // from the reference; keys without a sample keep their dark legend (identity colour).
+        let cols: Vec<[u8; 3]> = crate::widgets::key_colors::KEYS
+            .iter()
+            .map(|&(x, y, _, _, _)| KEY_LEGENDS.iter().find(|k| k.0 as i32 == x && k.1 as i32 == y).map_or([9, 10, 12], |k| k.4))
+            .collect();
+        crate::widgets::key_colors::paint_colors(ui, s, &cols);
     }
     let p = ui.painter().clone();
 

@@ -47,7 +47,22 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     let mut st: State = ui.ctx().data_mut(|d| d.get_temp::<State>(id)).unwrap_or_else(State::new);
     let kbv = keyboard::show(ui, s);
     let _ = &kbv;
-    crate::widgets::key_colors::paint(ui, s, crate::widgets::key_colors::Legend::Effect);
+    // Static preview per effect. Only the effects whose picture is known without the firmware
+    // are drawn: LED Off (219, all unlit) and Static (200) with a fixed colour (colour x
+    // brightness/5). A live feed (KeyboardWidget::set_key_colors) or any other effect keeps the
+    // rolling snapshot of the reference screenshot.
+    use crate::widgets::key_colors::{self, KeyboardWidget, Legend};
+    if KeyboardWidget::key_colors().is_some() {
+        key_colors::paint(ui, s, Legend::Effect);
+    } else if st.effect == 19 {
+        key_colors::paint(ui, s, Legend::Grey(0));
+    } else if st.effect == 0 && !st.random {
+        let k = st.brightness.clamp(0.0, 5.0) / 5.0;
+        let c = st.color.rgb.map(|v| (v as f32 * k).round() as u8);
+        key_colors::paint_colors(ui, s, &[c; 81]);
+    } else {
+        key_colors::paint(ui, s, Legend::Effect);
+    }
 
     // Bottom panel.
     s.tint(ui.painter(), color_panel::PANEL, 51);
