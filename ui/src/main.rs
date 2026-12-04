@@ -9,6 +9,10 @@
 //! `<screen>` is `splash` or one of 02_customkey, 03_macro, 04_light, 05_lcd,
 //! 06_customlightmode, 07_customlight, 08_music, 09_settings (a bare name or
 //! number prefix such as `customkey` / `02` also works).
+// Release builds are a GUI app: no console window opens when it is started from
+// Explorer. When started from a terminal we re-attach to it (see main) so
+// `--screenshot` and `--live` messages still print.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)] // shared API (assets, widgets, theme) is consumed by screens built later
 mod assets;
 mod chrome;
@@ -169,7 +173,23 @@ fn parse_view(name: &str) -> Option<View> {
         .map(|&s| View::Screen(s))
 }
 
+/// Attach to the parent terminal's console, if any, so println!/eprintln! from a
+/// windows-subsystem build reach it. Does nothing when started from Explorer.
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    attach_parent_console();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut shot = None;
     let mut live_hz: Option<u32> = None;
