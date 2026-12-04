@@ -1,0 +1,22 @@
+[package]
+name = "ek375"
+version = "0.1.0"
+edition = "2021"
+description = "Protocol library for the E-Dra EK375 Pro keyboard"
+license = "MIT"
+
+[lib]
+name = "ek375"
+path = "src/lib.rs"
+
+[features]
+default = ["hid"]
+hid = ["dep:hidapi"]
+
+[dependencies]
+hidapi = { version = "2", optional = true }
+
+[[bin]]
+name = "ek375-cli"
+path = "src/bin/ek375-cli.rs"
+required-features = ["hid"]
