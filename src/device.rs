@@ -128,6 +128,19 @@ impl<T: Transport> Device<T> {
         Ok(())
     }
 
+    /// `0x42D440` (`0x23`) / `0x427C40` (`0x20`): see `crate::perkey`. All reports go to the
+    /// same feature channel; the sequence's `chunk_delay_ms` is the original's per-report Sleep.
+    pub fn set_per_key(&mut self, request: &crate::perkey::Request) -> Result<(), DeviceError> {
+        let seq = request.sequence();
+        for report in &seq.reports {
+            self.transport.write_feature(report)?;
+            if seq.chunk_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(seq.chunk_delay_ms as u64));
+            }
+        }
+        Ok(())
+    }
+
     pub fn upload_custom_colors(&mut self, table: &[u8], variant: u8) -> Result<(), DeviceError> {
         if !matches!(variant, 3 | 9) {
             return Err(DeviceError::InvalidValue("variant must be 3 or 9"));

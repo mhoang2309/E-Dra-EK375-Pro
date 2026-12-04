@@ -72,6 +72,32 @@ pub enum DeviceCmd {
     SystemSettings(SystemSettings),
     /// `0x13`: lighting effect (begin, header, record, `0x02`, `0xF0`), `ek375::lighting`.
     SetEffect(EffectConfig),
+    /// `0x23` (screen 06) / `0x20` (screen 07) per-key colour table, `ek375::perkey`.
+    PerKey(ek375::perkey::Request),
+}
+
+/// Minimum spacing of live `0x20` updates while painting (latest request wins in between).
+const PERKEY_LIVE_PERIOD: Duration = Duration::from_millis(150);
+/// The `0xF5` poll stays off this long after a per-key command.
+const PERKEY_POLL_PAUSE: Duration = Duration::from_millis(500);
+
+impl DeviceCmd {
+    fn is_live_perkey(&self) -> bool {
+        matches!(self, DeviceCmd::PerKey(r) if r.action == ek375::perkey::Action::Live)
+    }
+}
+
+/// Latest wins: drop every live per-key request that a later per-key request of the same kind
+/// supersedes (a later Apply/Reset also replaces an earlier live update).
+fn coalesce(q: &mut VecDeque<(u64, DeviceCmd)>) {
+    let kinds: Vec<Option<ek375::perkey::Kind>> =
+        q.iter().map(|(_, c)| if let DeviceCmd::PerKey(r) = c { Some(r.kind) } else { None }).collect();
+    let mut i = 0;
+    q.retain(|(_, c)| {
+        let idx = i;
+        i += 1;
+        !(c.is_live_perkey() && kinds[idx + 1..].contains(&kinds[idx]))
+    });
 }
 
 impl DeviceCmd {
@@ -80,13 +106,17 @@ impl DeviceCmd {
             DeviceCmd::SyncTime(_) => "time sync (0x28)",
             DeviceCmd::SystemSettings(_) => "system settings (0x17)",
             DeviceCmd::SetEffect(_) => "lighting effect (0x13)",
+            DeviceCmd::PerKey(r) => match r.kind {
+                ek375::perkey::Kind::CustomTable => "custom light table (0x23)",
+                ek375::perkey::Kind::PerKey => "per-key RGB (0x20)",
+            },
         }
     }
 
     /// Commands that must stay in dry-run regardless of the global switch.
     fn forces_dry_run(&self) -> bool {
         match self {
-            DeviceCmd::SyncTime(_) | DeviceCmd::SetEffect(_) => false,
+            DeviceCmd::SyncTime(_) | DeviceCmd::SetEffect(_) | DeviceCmd::PerKey(_) => false,
             DeviceCmd::SystemSettings(_) => !SYSTEM_SETTINGS_REAL_SEND,
         }
     }
@@ -96,6 +126,7 @@ impl DeviceCmd {
             DeviceCmd::SyncTime(t) => dev.sync_time(t.unwrap_or_else(local_time)),
             DeviceCmd::SystemSettings(s) => dev.apply_system_settings(s),
             DeviceCmd::SetEffect(c) => dev.set_effect(c),
+            DeviceCmd::PerKey(r) => dev.set_per_key(r),
         }
     }
 }
@@ -329,6 +360,7 @@ fn run(live: Arc<Live>, ctx: egui::Context, rx: Receiver<(u64, DeviceCmd)>) {
     let mut pending: VecDeque<(u64, DeviceCmd)> = VecDeque::new();
     let (mut reads, mut window) = (0u32, Instant::now());
     let mut auto_id = u64::MAX;
+    let mut last_perkey: Option<Instant> = None;
     loop {
         // Pull everything the UI queued.
         loop {
@@ -338,6 +370,7 @@ fn run(live: Arc<Live>, ctx: egui::Context, rx: Receiver<(u64, DeviceCmd)>) {
                 Err(TryRecvError::Disconnected) => return,
             }
         }
+        coalesce(&mut pending);
         if dev.is_none() {
             // Commands cannot run without a keyboard: fail them right away.
             while let Some((id, cmd)) = pending.pop_front() {
@@ -363,11 +396,28 @@ fn run(live: Arc<Live>, ctx: egui::Context, rx: Receiver<(u64, DeviceCmd)>) {
             }
         }
         // Commands first, in order; the 0xF5 poll waits.
+        // Live per-key updates run at most every 150 ms; newer ones replace the waiting one.
+        if pending.front().map_or(false, |(_, c)| c.is_live_perkey()) {
+            if let Some(rest) = last_perkey.and_then(|t| PERKEY_LIVE_PERIOD.checked_sub(t.elapsed())) {
+                match rx.recv_timeout(rest) {
+                    Ok(c) => pending.push_back(c),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                continue;
+            }
+        }
         if let Some((id, cmd)) = pending.pop_front() {
+            if matches!(cmd, DeviceCmd::PerKey(_)) {
+                last_perkey = Some(Instant::now());
+            }
             if live.dry_run || cmd.forces_dry_run() {
                 eprintln!("dry-run {}: report sequence follows", cmd.name());
             }
             let failed = run_command(&live, &ctx, dev.as_mut().unwrap(), id, &cmd);
+            if matches!(cmd, DeviceCmd::PerKey(_)) {
+                last_perkey = Some(Instant::now());
+            }
             if failed && live.connected.load(Ordering::Relaxed) {
                 // A failed write usually means the cable was pulled: drop the link and reconnect.
                 eprintln!("device: command failed; reconnecting");
@@ -379,7 +429,9 @@ fn run(live: Arc<Live>, ctx: egui::Context, rx: Receiver<(u64, DeviceCmd)>) {
             }
             continue;
         }
-        if !live.active.load(Ordering::Relaxed) {
+        // The 0xF5 poll stays off while per-key commands are streaming.
+        let quiet = last_perkey.map_or(false, |t| t.elapsed() < PERKEY_POLL_PAUSE);
+        if !live.active.load(Ordering::Relaxed) || quiet {
             reads = 0;
             window = Instant::now();
             // Sleep on the queue so commands are picked up promptly.
@@ -543,6 +595,57 @@ mod tests {
         assert_eq!(got[3], "dry-run feature: 00 04 02 00 (+61 zero bytes)");
         assert_eq!(got[4], "dry-run feature: 00 04 F0 00 (+61 zero bytes)");
         assert!(!cmd.forces_dry_run());
+    }
+
+    fn perkey(kind: ek375::perkey::Kind, action: ek375::perkey::Action, c0: Option<[u8; 3]>) -> DeviceCmd {
+        let mut colors = [None; ek375::perkey::KEY_COUNT];
+        colors[0] = c0;
+        DeviceCmd::PerKey(ek375::perkey::Request { kind, action, colors })
+    }
+
+    /// One 0x23 apply and one 0x20 live update through the dry-run path
+    /// (`cargo test perkey_dry_run -- --nocapture`).
+    #[test]
+    fn perkey_dry_run_log() {
+        use ek375::perkey::{Action, Kind};
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l = lines.clone();
+        let mut dev = Device::new(DryRunTransport::new(Null, true, move |kind, b| {
+            l.lock().unwrap().push(format!("dry-run {kind}: {}", hex(b)));
+        }));
+        let apply = perkey(Kind::CustomTable, Action::Apply, Some([1, 2, 3]));
+        println!("dry-run {}: report sequence follows", apply.name());
+        apply.run(&mut dev).unwrap();
+        let a: Vec<String> = lines.lock().unwrap().drain(..).collect();
+        let live = perkey(Kind::PerKey, Action::Live, Some([1, 2, 3]));
+        println!("dry-run {}: report sequence follows", live.name());
+        live.run(&mut dev).unwrap();
+        let b: Vec<String> = lines.lock().unwrap().drain(..).collect();
+        for s in a.iter().chain(b.iter()) {
+            println!("{s}");
+        }
+        assert_eq!(a.len(), 13);
+        assert_eq!(a[0], "dry-run feature: 00 04 18 00 (+61 zero bytes)");
+        assert_eq!(a[1], "dry-run feature: 00 04 23 00 00 00 00 00 00 09 (+55 zero bytes)");
+        assert_eq!(a[11], "dry-run feature: 00 04 02 00 (+61 zero bytes)");
+        assert_eq!(a[12], "dry-run feature: 00 04 F0 00 (+61 zero bytes)");
+        assert_eq!(b.len(), 10);
+        assert_eq!(b[0], "dry-run feature: 00 04 20 00 00 00 00 00 00 08 (+55 zero bytes)");
+        assert_eq!(b[9], "dry-run feature: 00 04 02 00 (+61 zero bytes)");
+    }
+
+    #[test]
+    fn live_perkey_updates_coalesce_latest_wins() {
+        use ek375::perkey::{Action, Kind};
+        let mut q: VecDeque<(u64, DeviceCmd)> = VecDeque::new();
+        q.push_back((1, perkey(Kind::PerKey, Action::Live, Some([1, 0, 0]))));
+        q.push_back((2, DeviceCmd::SyncTime(None)));
+        q.push_back((3, perkey(Kind::PerKey, Action::Live, Some([2, 0, 0]))));
+        q.push_back((4, perkey(Kind::CustomTable, Action::Apply, None)));
+        q.push_back((5, perkey(Kind::PerKey, Action::Live, Some([3, 0, 0]))));
+        coalesce(&mut q);
+        let ids: Vec<u64> = q.iter().map(|(i, _)| *i).collect();
+        assert_eq!(ids, [2, 4, 5]);
     }
 
     #[test]

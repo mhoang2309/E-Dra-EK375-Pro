@@ -4,7 +4,7 @@
 //! * `0x23` custom-light colour table, builder `0x42D440` (screen 06, sent on Apply):
 //!   `04 18`, `04 23` (`byte[8]` = 9 full / 3 small), table (`0x240` / `0xC0` bytes in 64-byte
 //!   chunks), `04 02`, `04 F0`; then the original calls `0x42D7C0` (custom effect selector,
-//!   [`custom_effect_select_reports`]). Device index `[this+0x850]` (the configuration channel).
+//!   [`custom_effect_select_reports`]). Per-report `Sleep([this+0x850])`.
 //!   Full table: 4-byte records `[light_index, R, G, B]` stored at `light_index * 4` (the loop at
 //!   `0x42D5D8..0x42D600` writes `+1,+2,+3` from item `+0xC..+0xE` and `+0` = the index), marker
 //!   `AA 55` at `0x23E` (`mov word [ebp-0x122], 0x55AA`). Small table: one byte per key at
@@ -13,7 +13,8 @@
 //! * `0x20` per-key RGB table, builders `0x427C40` (idle tick of the Custom Light tab, i.e. live
 //!   while painting) and `0x435870` (music frame): `04 20` (`byte[8]` = 8 full / 3 small),
 //!   table `0x200` / `0xC0` bytes via the bulk writer `0x4570D0`, `04 02`. No `04 18`, no `04 F0`,
-//!   and the transport index is the constant 5 (`push 5` at `0x427CA2`, `0x427EF4`, `0x42598F`).
+//!   and the constant 5 (`push 5` at `0x427CA2`, `0x427EF4`) is the `Sleep` argument of `0x456E40`,
+//!   not a channel (`0x456EB5`: `push [ebp+0x14]; call Sleep`); the same MI_03 device is used.
 //!   Records are written *sequentially in key-item order* (`edi += 4` per item), not at
 //!   `light_index * 4`: `[light_index, R, G, B]`, black when the key is not lit.
 //!
@@ -62,14 +63,12 @@ pub enum Action {
     Live,
 }
 
-/// HID collection the original writes to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Channel {
-    /// Device index `[this+0x850]`.
-    Config,
-    /// Constant device index 5 (`0x20` realtime writes).
-    Realtime,
-}
+/// Delay after each report, `Sleep(n)` in `0x456E40` (its 5th argument, `[ebp+0x14]`, goes to
+/// `Sleep` at `0x456EB5`). The "5" the `0x20` builders push is this delay, NOT a channel: all
+/// commands use the same device object (`[this+0x814]`, MI_03 feature channel).
+pub const REALTIME_DELAY_MS: u8 = 5;
+/// `[this+0x850]` is not recovered; the `0xF5` read path uses 5 ms as well.
+pub const CONFIG_DELAY_MS: u8 = 5;
 
 /// What the UI hands to the device hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,10 +87,11 @@ impl Request {
     }
 }
 
-/// Reports to send in order, and on which channel.
+/// Reports to send in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sequence {
-    pub channel: Channel,
+    /// Sleep after each report (ms).
+    pub chunk_delay_ms: u8,
     pub reports: Vec<Report>,
 }
 
@@ -166,7 +166,7 @@ pub fn custom_light_sequence(colors: &KeyColors, variant: Variant) -> Sequence {
     reports.extend(feature_reports(&custom_light_table(colors, variant)));
     reports.push(cmd(Command::Commit, None));
     reports.push(cmd(Command::Finalize, None));
-    Sequence { channel: Channel::Config, reports }
+    Sequence { chunk_delay_ms: CONFIG_DELAY_MS, reports }
 }
 
 /// `0x427C40`: `04 20`, table (64-byte chunks), `04 02`.
@@ -177,7 +177,7 @@ pub fn per_key_sequence(colors: &KeyColors, variant: Variant) -> Sequence {
     )];
     reports.extend(feature_reports(&per_key_table(colors, variant)));
     reports.push(cmd(Command::Commit, None));
-    Sequence { channel: Channel::Realtime, reports }
+    Sequence { chunk_delay_ms: REALTIME_DELAY_MS, reports }
 }
 
 /// The row `0x42D7C0` reads from `t_light_data` (mode `0x14`, selection = its argument). The
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn custom_sequence_order() {
         let s = custom_light_sequence(&sample(), Variant::Full);
-        assert_eq!(s.channel, Channel::Config);
+        assert_eq!(s.chunk_delay_ms, CONFIG_DELAY_MS);
         // begin, header, 9 data chunks, commit, finalize
         assert_eq!(s.reports.len(), 1 + 1 + 9 + 1 + 1);
         assert_eq!(s.reports[0][2], 0x18);
@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn per_key_sequence_order() {
         let s = per_key_sequence(&sample(), Variant::Full);
-        assert_eq!(s.channel, Channel::Realtime);
+        assert_eq!(s.chunk_delay_ms, REALTIME_DELAY_MS);
         assert_eq!(s.reports.len(), 1 + 8 + 1); // header, 8 chunks, commit; no 0x18/0xF0
         assert_eq!(&s.reports[0][1..4], &[0x04, 0x20, 0x00]);
         assert_eq!(s.reports[0][9], 8);
@@ -309,7 +309,7 @@ mod tests {
             ("0x23", custom_light_sequence(&sample(), Variant::Full)),
             ("0x20", per_key_sequence(&sample(), Variant::Full)),
         ] {
-            eprintln!("{name} channel {:?}, {} reports", s.channel, s.reports.len());
+            eprintln!("{name} delay {} ms, {} reports", s.chunk_delay_ms, s.reports.len());
             for r in s.reports.iter().take(3) {
                 eprintln!("  {}", r.iter().take(24).map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "));
             }
