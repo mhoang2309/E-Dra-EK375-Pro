@@ -1,6 +1,6 @@
 use crate::protocol::{
     feature_reports, output_report, Command, CommandReport, LightingEffect, ProtocolError,
-    TimeFields,
+    SystemSettings, TimeFields,
 };
 use crate::transport::{Transport, TransportError};
 
@@ -153,9 +153,25 @@ impl<T: Transport> Device<T> {
         Ok(())
     }
 
+    /// `0x437B20`: `04 18` begin, `04 28` (`byte[8]=1`), the 64-byte time record, `04 02` commit.
+    /// No `0xF0`. (The original sends these with device index `0x0A`; see SPEC 5.10.)
     pub fn sync_time(&mut self, time: TimeFields) -> Result<(), DeviceError> {
+        let data = time.data()?;
+        self.begin()?;
         self.command(Command::TimeSync, &args_with(8, 1))?;
-        self.feature_data(&time.data()?)?;
+        self.feature_data(&data)?;
+        self.commit()
+    }
+
+    /// `0x436B20`: `04 18` begin, `04 17 <flag>` (`byte[8]=1`), the 64-byte settings record,
+    /// `04 02` commit. No `0xF0`.
+    pub fn apply_system_settings(&mut self, settings: &SystemSettings) -> Result<(), DeviceError> {
+        let data = settings.data()?;
+        self.begin()?;
+        let mut args = args_with(8, 1);
+        args[0] = settings.flag;
+        self.command(Command::SystemSettings, &args)?;
+        self.feature_data(&data)?;
         self.commit()
     }
 
@@ -194,6 +210,59 @@ impl<T: Transport> Device<T> {
             .chunks_exact(4)
             .map(|chunk| [chunk[0], chunk[1], chunk[2], chunk[3]])
             .collect())
+    }
+}
+
+/// Transport wrapper with a dry-run switch. While `dry_run` is on, every feature/output report is
+/// passed to `log` (with a label) instead of the device; when off, writes are forwarded to the
+/// inner transport. Reads (`feature_read`, `read_input`) always go to the inner transport.
+pub struct DryRunTransport<T: Transport> {
+    inner: T,
+    dry_run: bool,
+    log: Box<dyn FnMut(&str, &[u8]) + Send>,
+}
+
+impl<T: Transport> DryRunTransport<T> {
+    pub fn new(inner: T, dry_run: bool, log: impl FnMut(&str, &[u8]) + Send + 'static) -> Self {
+        Self { inner, dry_run, log: Box::new(log) }
+    }
+
+    pub fn set_dry_run(&mut self, on: bool) {
+        self.dry_run = on;
+    }
+
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T: Transport> Transport for DryRunTransport<T> {
+    fn write_feature(&mut self, report: &[u8; 65]) -> Result<(), TransportError> {
+        if self.dry_run {
+            (self.log)("feature", report);
+            return Ok(());
+        }
+        self.inner.write_feature(report)
+    }
+
+    fn write_output(&mut self, report: &[u8; 4097]) -> Result<(), TransportError> {
+        if self.dry_run {
+            (self.log)("output", report);
+            return Ok(());
+        }
+        self.inner.write_output(report)
+    }
+
+    fn read_input(&mut self) -> Result<[u8; 4], TransportError> {
+        self.inner.read_input()
+    }
+
+    fn feature_read(
+        &mut self,
+        request: &[u8; 65],
+        response: &mut [u8],
+    ) -> Result<usize, TransportError> {
+        self.inner.feature_read(request, response)
     }
 }
 
@@ -291,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn time_sync_sends_two_reports_then_commit() {
+    fn time_sync_exact_report_bytes() {
         let mut device = Device::new(MockTransport::default());
         device
             .sync_time(TimeFields {
@@ -301,14 +370,85 @@ mod tests {
                 hour: 1,
                 minute: 2,
                 second: 3,
+                lcd_view: 1,
             })
             .unwrap();
-        let reports = &device.transport().feature;
-        assert_eq!(reports[0][2], 0x28);
-        assert_eq!(reports[1][1], 26);
-        assert_eq!(reports[1][2], 0x5A);
-        assert_eq!(reports[1][7], 3);
-        assert_eq!(reports[2][2], 0x02);
+        let r = &device.transport().feature;
+        assert_eq!(r.len(), 4, "begin, 0x28, data, commit");
+        let mut begin = [0u8; 65];
+        begin[1] = 0x04;
+        begin[2] = 0x18;
+        assert_eq!(r[0], begin);
+        let mut cmd = [0u8; 65];
+        cmd[1] = 0x04;
+        cmd[2] = 0x28;
+        cmd[9] = 1; // record offset 8 -> wire byte 9
+        assert_eq!(r[1], cmd);
+        let mut data = [0u8; 65];
+        data[1..10].copy_from_slice(&[0, 1, 0x5A, 26, 12, 4, 1, 2, 3]);
+        data[63] = 0xAA;
+        data[64] = 0x55;
+        assert_eq!(r[2], data);
+        let mut commit = [0u8; 65];
+        commit[1] = 0x04;
+        commit[2] = 0x02;
+        assert_eq!(r[3], commit);
+    }
+
+    #[test]
+    fn system_settings_exact_report_bytes() {
+        let mut device = Device::new(MockTransport::default());
+        device
+            .apply_system_settings(&SystemSettings {
+                flag: 0,
+                game_mode: true,
+                disable_alt_tab: true,
+                disable_alt_f4: false,
+                disable_win: true,
+                layer_button: false,
+                sleep_light: 0,
+                response: 3,
+            })
+            .unwrap();
+        let r = &device.transport().feature;
+        assert_eq!(r.len(), 4, "begin, 0x17, data, commit");
+        assert_eq!(r[0][..4], [0, 0x04, 0x18, 0]);
+        let mut cmd = [0u8; 65];
+        cmd[1] = 0x04;
+        cmd[2] = 0x17;
+        cmd[9] = 1;
+        assert_eq!(r[1], cmd);
+        let mut data = [0u8; 65];
+        data[1..10].copy_from_slice(&[0, 1, 1, 0, 1, 0, 0, 0, 3]);
+        data[63] = 0xAA;
+        data[64] = 0x55;
+        assert_eq!(r[2], data);
+        assert_eq!(r[3][..4], [0, 0x04, 0x02, 0]);
+    }
+
+    #[test]
+    fn dry_run_logs_writes_and_never_reaches_the_inner_transport() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let l = log.clone();
+        let mut inner = MockTransport::default();
+        inner.response = vec![7; 4];
+        let mut device = Device::new(DryRunTransport::new(inner, true, move |label, bytes| {
+            l.lock().unwrap().push((label.to_string(), bytes.to_vec()));
+        }));
+        device.begin().unwrap();
+        {
+            let logged = log.lock().unwrap();
+            assert_eq!(logged.len(), 1);
+            assert_eq!(logged[0].0, "feature");
+            assert_eq!(logged[0].1[..3], [0, 0x04, 0x18]);
+        }
+        assert!(device.transport().inner().feature.is_empty(), "nothing reached the device");
+        // Reads still pass through.
+        assert_eq!(device.read_colors(9).unwrap(), vec![[7, 7, 7, 7]]);
+        // With the switch off the write is forwarded.
+        device.transport_mut().set_dry_run(false);
+        device.begin().unwrap();
+        assert_eq!(device.transport().inner().feature.len(), 1);
     }
 
     fn sample_payload() -> Vec<u8> {

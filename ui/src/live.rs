@@ -1,19 +1,129 @@
-//! Live keyboard link: a background thread that connects to the cable keyboard and, while the
-//! Light Effect screen is visible, polls the `0xF5` per-key colour readback and mirrors it on the
-//! keyboard widget. The only HID traffic is the existing read sequence (`0xF5` request, status
-//! and payload reads, `0x02` end-of-read report); nothing else is ever written.
+//! Device service: ONE background thread owns the connection to the cable keyboard and is the only
+//! code in the UI that talks HID.
+//!
+//! * Connection: finds the cable keyboard by product string (`HidTransport::open`, never the 2.4G
+//!   receiver) and retries every 2 s while it is absent. After every (re)connect it sends the time
+//!   sync once, like the original does.
+//! * Commands: screens call [`send`] with a [`DeviceCmd`]; the thread runs them strictly in order
+//!   and reports each outcome as a [`DeviceEvent`] ([`take_events`] drains them, [`status`] gives
+//!   the connection flag and the last result for the status indicator).
+//! * Live mirror: while the Light Effect screen is on screen (`Live::active`) the thread polls the
+//!   `0xF5` per-key colour readback. The poll is skipped while commands are queued and never runs
+//!   concurrently with one (single thread).
+//! * Safety: `EK375_DRY_RUN=1|0` overrides [`DRY_RUN_DEFAULT`]. In dry-run every write report is
+//!   logged to stderr as hex (`dry-run <cmd>: ...`) and nothing is written to the keyboard; the
+//!   result is reported as "dry-run". Reads (`0xF5`) always go to the real device.
+//!   [`SYSTEM_SETTINGS_REAL_SEND`] additionally keeps `0x17` in dry-run until its unresolved bytes
+//!   are settled (see SPEC 5.9).
+//!
+//! # Adding a command
+//! 1. Add the typed device operation to `src/device.rs` (report builder in `src/protocol.rs`, with
+//!    a unit test that asserts the exact report bytes).
+//! 2. Add a variant to [`DeviceCmd`] below.
+//! 3. Give it a `name()` and a `run()` arm (that is all: the thread, queue, dry-run logging, result
+//!    events and status indicator are generic). Set `forces_dry_run()` to true for a command that
+//!    must not reach the hardware yet.
+//! 4. From a screen call `crate::live::send(DeviceCmd::...)`; read the outcome with
+//!    `crate::live::take_events()` or `crate::live::status()`.
 use crate::widgets::key_colors::KeyboardWidget;
 use eframe::egui;
-use ek375::device::Device;
+use ek375::device::{Device, DeviceError, DryRunTransport};
 use ek375::hid::HidTransport;
+use ek375::protocol::{SystemSettings, TimeFields};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Reconnect poll period while no keyboard is open.
 const RECONNECT: Duration = Duration::from_secs(2);
 /// Variant argument of `0xF5` (per-key RGB, 4 bytes per key).
 const VARIANT: u8 = 9;
+
+/// Dry-run default (no write reaches the keyboard). The coordinator flips this to `false` after
+/// the first supervised real test. `EK375_DRY_RUN=0|1` overrides it at run time.
+pub const DRY_RUN_DEFAULT: bool = true;
+/// `0x17` stays in dry-run even when [`DRY_RUN_DEFAULT`] is off: record bytes 5 (`KeyLayerButton`)
+/// and 6 (`sleep_light`) and the command flag `[this+0x818]` come from state the UI does not have.
+pub const SYSTEM_SETTINGS_REAL_SEND: bool = false;
+/// `LCDViewList::GetCurSel() + 1` for the time record: the LCD screen shows one selected view.
+pub const LCD_VIEW_BYTE: u8 = 1;
+
+/// Is dry-run on? (`EK375_DRY_RUN=0|false|off` disables, anything else non-empty enables.)
+pub fn dry_run() -> bool {
+    match std::env::var("EK375_DRY_RUN") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => DRY_RUN_DEFAULT,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands (the one place to extend)
+// ---------------------------------------------------------------------------------------------
+
+/// A typed request from the UI to the keyboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceCmd {
+    /// `0x28`: write the PC's local time (`None` = read the clock now; tests pass a fixed value).
+    SyncTime(Option<TimeFields>),
+    /// `0x17`: game mode / Alt+Tab / Alt+F4 / Windows key / response time.
+    SystemSettings(SystemSettings),
+}
+
+impl DeviceCmd {
+    pub fn name(&self) -> &'static str {
+        match self {
+            DeviceCmd::SyncTime(_) => "time sync (0x28)",
+            DeviceCmd::SystemSettings(_) => "system settings (0x17)",
+        }
+    }
+
+    /// Commands that must stay in dry-run regardless of the global switch.
+    fn forces_dry_run(&self) -> bool {
+        match self {
+            DeviceCmd::SyncTime(_) => false,
+            DeviceCmd::SystemSettings(_) => !SYSTEM_SETTINGS_REAL_SEND,
+        }
+    }
+
+    fn run<T: ek375::transport::Transport>(&self, dev: &mut Device<T>) -> Result<(), DeviceError> {
+        match self {
+            DeviceCmd::SyncTime(t) => dev.sync_time(t.unwrap_or_else(local_time)),
+            DeviceCmd::SystemSettings(s) => dev.apply_system_settings(s),
+        }
+    }
+}
+
+type Link = Device<DryRunTransport<HidTransport>>;
+
+/// Outcome of one command.
+#[derive(Debug, Clone)]
+pub struct DeviceEvent {
+    pub id: u64,
+    pub cmd: &'static str,
+    /// `Ok(note)` ("sent" / "dry-run") or `Err(message)`.
+    pub result: Result<&'static str, String>,
+    pub at: Instant,
+}
+
+impl DeviceEvent {
+    pub fn ok(&self) -> bool {
+        self.result.is_ok()
+    }
+}
+
+/// Snapshot for the status indicator.
+#[derive(Debug, Clone)]
+pub struct Status {
+    pub connected: bool,
+    pub dry_run: bool,
+    pub last: Option<DeviceEvent>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared state
+// ---------------------------------------------------------------------------------------------
 
 /// State shared between the UI and the device thread.
 pub struct Live {
@@ -24,29 +134,180 @@ pub struct Live {
     pub hz: AtomicU32,
     /// Successful reads so far.
     pub reads: AtomicU32,
+    dry_run: bool,
+    tx: Mutex<Sender<(u64, DeviceCmd)>>,
+    next_id: AtomicU32,
+    events: Mutex<VecDeque<DeviceEvent>>,
+    last: Mutex<Option<DeviceEvent>>,
 }
 
+static SERVICE: OnceLock<Arc<Live>> = OnceLock::new();
+
 impl Live {
-    /// Start the device thread. `hz` is the requested polling rate (clamped to 1..=16).
+    /// Start the device thread (once). `hz` is the live-mirror rate (clamped to 1..=16).
     pub fn spawn(ctx: egui::Context, hz: u32) -> Arc<Live> {
+        let (tx, rx) = channel();
         let live = Arc::new(Live {
             active: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             hz: AtomicU32::new(hz.clamp(1, 16)),
             reads: AtomicU32::new(0),
+            dry_run: dry_run(),
+            tx: Mutex::new(tx),
+            next_id: AtomicU32::new(1),
+            events: Mutex::new(VecDeque::new()),
+            last: Mutex::new(None),
         });
+        let _ = SERVICE.set(live.clone());
+        if live.dry_run {
+            eprintln!("device: DRY-RUN on, no write reaches the keyboard (EK375_DRY_RUN=0 to send)");
+        }
         let l = live.clone();
-        std::thread::Builder::new().name("ek375-live".into()).spawn(move || run(l, ctx)).expect("spawn device thread");
+        std::thread::Builder::new().name("ek375-device".into()).spawn(move || run(l, ctx, rx)).expect("spawn device thread");
         live
+    }
+
+    fn report(&self, ctx: &egui::Context, event: DeviceEvent) {
+        match &event.result {
+            Ok(note) => eprintln!("device: #{} {} -> {note}", event.id, event.cmd),
+            Err(e) => eprintln!("device: #{} {} FAILED: {e}", event.id, event.cmd),
+        }
+        *self.last.lock().unwrap() = Some(event.clone());
+        let mut q = self.events.lock().unwrap();
+        q.push_back(event);
+        while q.len() > 64 {
+            q.pop_front();
+        }
+        ctx.request_repaint();
     }
 }
 
-fn run(live: Arc<Live>, ctx: egui::Context) {
-    let mut dev: Option<Device<HidTransport>> = None;
+/// Queue a command. Returns its id, or `None` when the service is not running
+/// (`--no-device`, screenshot mode): the UI then simply stays UI-only.
+pub fn send(cmd: DeviceCmd) -> Option<u64> {
+    let live = SERVICE.get()?;
+    let id = live.next_id.fetch_add(1, Ordering::Relaxed) as u64;
+    live.tx.lock().unwrap().send((id, cmd)).ok()?;
+    Some(id)
+}
+
+/// Drain the finished-command events (oldest first).
+pub fn take_events() -> Vec<DeviceEvent> {
+    SERVICE.get().map_or_else(Vec::new, |l| l.events.lock().unwrap().drain(..).collect())
+}
+
+/// Connection flag and the most recent command result; `None` when the service is not running.
+pub fn status() -> Option<Status> {
+    let l = SERVICE.get()?;
+    Some(Status { connected: l.connected.load(Ordering::Relaxed), dry_run: l.dry_run, last: l.last.lock().unwrap().clone() })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local time (the original calls `GetLocalTime`)
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn local_parts() -> (u16, u8, u8, u8, u8, u8) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        ms: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(t: *mut SystemTime);
+    }
+    let mut t = SystemTime::default();
+    // SAFETY: valid out-pointer to a SYSTEMTIME-sized struct.
+    unsafe { GetLocalTime(&mut t) };
+    (t.year, t.month as u8, t.day as u8, t.hour as u8, t.minute as u8, t.second as u8)
+}
+
+#[cfg(not(windows))]
+fn local_parts() -> (u16, u8, u8, u8, u8, u8) {
+    // No timezone database here: UTC is the best portable fallback.
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    civil_from_unix(secs)
+}
+
+/// Unix seconds -> (year, month, day, hour, minute, second), proleptic Gregorian, UTC.
+pub fn civil_from_unix(secs: u64) -> (u16, u8, u8, u8, u8, u8) {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    let year = (yoe + era * 400 + i64::from(month <= 2)) as u16;
+    (year, month, day, (rem / 3600) as u8, (rem % 3600 / 60) as u8, (rem % 60) as u8)
+}
+
+/// The PC's local time as the `0x28` record fields.
+pub fn local_time() -> TimeFields {
+    let (year, month, day, hour, minute, second) = local_parts();
+    TimeFields { year, month, day, hour, minute, second, lcd_view: LCD_VIEW_BYTE }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The thread
+// ---------------------------------------------------------------------------------------------
+
+fn hex(bytes: &[u8]) -> String {
+    // Trailing zeros are elided to keep the log readable; the report is always 65 bytes.
+    let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1).max(4);
+    let mut s: String = bytes[..end.min(bytes.len())].iter().map(|b| format!("{b:02X} ")).collect();
+    if end < bytes.len() {
+        s.push_str(&format!("(+{} zero bytes)", bytes.len() - end));
+    }
+    s
+}
+
+fn run_command(live: &Live, ctx: &egui::Context, dev: &mut Link, id: u64, cmd: &DeviceCmd) -> bool {
+    let name = cmd.name();
+    let dry = live.dry_run || cmd.forces_dry_run();
+    dev.transport_mut().set_dry_run(dry);
+    let res = cmd.run(dev);
+    dev.transport_mut().set_dry_run(live.dry_run);
+    let result = match res {
+        Ok(()) => Ok(if dry { "dry-run" } else { "sent" }),
+        Err(e) => Err(e.to_string()),
+    };
+    let failed = result.is_err();
+    live.report(ctx, DeviceEvent { id, cmd: name, result, at: Instant::now() });
+    failed
+}
+
+fn run(live: Arc<Live>, ctx: egui::Context, rx: Receiver<(u64, DeviceCmd)>) {
+    let mut dev: Option<Link> = None;
     let mut last_try: Option<Instant> = None;
+    let mut pending: VecDeque<(u64, DeviceCmd)> = VecDeque::new();
     let (mut reads, mut window) = (0u32, Instant::now());
+    let mut auto_id = u64::MAX;
     loop {
+        // Pull everything the UI queued.
+        loop {
+            match rx.try_recv() {
+                Ok(c) => pending.push_back(c),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
         if dev.is_none() {
+            // Commands cannot run without a keyboard: fail them right away.
+            while let Some((id, cmd)) = pending.pop_front() {
+                live.report(&ctx, DeviceEvent { id, cmd: cmd.name(), result: Err("keyboard not connected".into()), at: Instant::now() });
+            }
             if last_try.map_or(false, |t| t.elapsed() < RECONNECT) {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
@@ -54,18 +315,44 @@ fn run(live: Arc<Live>, ctx: egui::Context) {
             last_try = Some(Instant::now());
             match HidTransport::open() {
                 Ok(t) if t.has_feature() => {
-                    eprintln!("live: connected to cable keyboard");
-                    dev = Some(Device::new(t));
+                    eprintln!("device: connected to cable keyboard");
+                    let label = |kind: &str, b: &[u8]| eprintln!("dry-run {kind}: {}", hex(b));
+                    dev = Some(Device::new(DryRunTransport::new(t, live.dry_run, label)));
                     live.connected.store(true, Ordering::Relaxed);
+                    // The original syncs the clock once after connecting.
+                    pending.push_back((auto_id, DeviceCmd::SyncTime(None)));
+                    auto_id -= 1;
                     ctx.request_repaint();
                 }
                 _ => continue,
             }
         }
+        // Commands first, in order; the 0xF5 poll waits.
+        if let Some((id, cmd)) = pending.pop_front() {
+            if live.dry_run || cmd.forces_dry_run() {
+                eprintln!("dry-run {}: report sequence follows", cmd.name());
+            }
+            let failed = run_command(&live, &ctx, dev.as_mut().unwrap(), id, &cmd);
+            if failed && live.connected.load(Ordering::Relaxed) {
+                // A failed write usually means the cable was pulled: drop the link and reconnect.
+                eprintln!("device: command failed; reconnecting");
+                dev = None;
+                live.connected.store(false, Ordering::Relaxed);
+                KeyboardWidget::clear_key_colors();
+                last_try = Some(Instant::now());
+                ctx.request_repaint();
+            }
+            continue;
+        }
         if !live.active.load(Ordering::Relaxed) {
             reads = 0;
             window = Instant::now();
-            std::thread::sleep(Duration::from_millis(50));
+            // Sleep on the queue so commands are picked up promptly.
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(c) => pending.push_back(c),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
             continue;
         }
         let started = Instant::now();
@@ -94,7 +381,116 @@ fn run(live: Arc<Live>, ctx: egui::Context) {
         }
         let period = Duration::from_millis(1000 / live.hz.load(Ordering::Relaxed).max(1) as u64);
         if let Some(rest) = period.checked_sub(started.elapsed()) {
-            std::thread::sleep(rest);
+            // Wake early if a command arrives.
+            match rx.recv_timeout(rest) {
+                Ok(c) => pending.push_back(c),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_time_conversion() {
+        // 2026-12-04 01:02:03 UTC
+        assert_eq!(civil_from_unix(1_796_346_123), (2026, 12, 4, 1, 2, 3));
+        assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(civil_from_unix(951_782_400), (2000, 2, 29, 0, 0, 0));
+    }
+
+    #[test]
+    fn local_time_is_a_valid_record() {
+        let t = local_time();
+        let d = t.data().expect("valid time record");
+        assert_eq!(d[1], LCD_VIEW_BYTE);
+        assert_eq!(d[2], 0x5A);
+    }
+
+    #[test]
+    fn hex_log_elides_trailing_zeros() {
+        let mut r = [0u8; 65];
+        r[1] = 4;
+        r[2] = 0x28;
+        assert_eq!(hex(&r), "00 04 28 00 (+61 zero bytes)");
+    }
+
+    struct Null;
+    impl ek375::transport::Transport for Null {
+        fn write_feature(&mut self, _: &[u8; 65]) -> Result<(), ek375::transport::TransportError> {
+            panic!("dry-run must not write")
+        }
+        fn write_output(&mut self, _: &[u8; 4097]) -> Result<(), ek375::transport::TransportError> {
+            panic!("dry-run must not write")
+        }
+        fn read_input(&mut self) -> Result<[u8; 4], ek375::transport::TransportError> {
+            Ok([0; 4])
+        }
+    }
+
+    /// Runs both commands through the same dry-run path the service uses and checks/prints the
+    /// exact report sequence (`cargo test dry_run_logs -- --nocapture` shows it).
+    #[test]
+    fn dry_run_logs_exact_reports_for_both_commands() {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l = lines.clone();
+        let mut dev = Device::new(DryRunTransport::new(Null, true, move |kind, b| {
+            l.lock().unwrap().push(format!("dry-run {kind}: {}", hex(b)));
+        }));
+        let t = TimeFields { year: 2026, month: 12, day: 4, hour: 1, minute: 2, second: 3, lcd_view: LCD_VIEW_BYTE };
+        DeviceCmd::SyncTime(Some(t)).run(&mut dev).unwrap();
+        let time_lines: Vec<String> = lines.lock().unwrap().drain(..).collect();
+        for s in &time_lines {
+            println!("{s}");
+        }
+        assert_eq!(
+            time_lines,
+            [
+                "dry-run feature: 00 04 18 00 (+61 zero bytes)",
+                "dry-run feature: 00 04 28 00 00 00 00 00 00 01 (+55 zero bytes)",
+                "dry-run feature: 00 00 01 5A 1A 0C 04 01 02 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 AA 55 ",
+                "dry-run feature: 00 04 02 00 (+61 zero bytes)",
+            ]
+        );
+        let s = SystemSettings {
+            flag: 0,
+            game_mode: true,
+            disable_alt_tab: true,
+            disable_alt_f4: false,
+            disable_win: true,
+            layer_button: false,
+            sleep_light: 0,
+            response: 3,
+        };
+        DeviceCmd::SystemSettings(s).run(&mut dev).unwrap();
+        let set_lines: Vec<String> = lines.lock().unwrap().drain(..).collect();
+        for s in &set_lines {
+            println!("{s}");
+        }
+        assert_eq!(set_lines.len(), 4);
+        assert_eq!(set_lines[1], "dry-run feature: 00 04 17 00 00 00 00 00 00 01 (+55 zero bytes)");
+        assert!(set_lines[2].starts_with("dry-run feature: 00 00 01 01 00 01 00 00 00 03 00"));
+        assert!(set_lines[2].ends_with("AA 55 "));
+    }
+
+    #[test]
+    fn commands_are_named_and_gated() {
+        let t = DeviceCmd::SyncTime(None);
+        assert!(!t.forces_dry_run());
+        let s = DeviceCmd::SystemSettings(SystemSettings {
+            flag: 0,
+            game_mode: false,
+            disable_alt_tab: false,
+            disable_alt_f4: false,
+            disable_win: false,
+            layer_button: false,
+            sleep_light: 0,
+            response: 1,
+        });
+        assert_eq!(s.forces_dry_run(), !SYSTEM_SETTINGS_REAL_SEND);
     }
 }

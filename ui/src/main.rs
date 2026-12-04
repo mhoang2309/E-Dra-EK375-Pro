@@ -1,8 +1,13 @@
 //! EK375 Pro desktop UI: pixel-faithful reimplementation of the E-Dra driver app.
-//! Device I/O only with `--live` (read-only 0xF5 colour mirror on screen 04). Layout is absolute, in the original 1200x720 design pixels.
+//! Device I/O runs in one background service (live.rs): live 0xF5 mirror on screen 04, time sync
+//! and system settings. Writes are dry-run (logged, not sent) while `live::DRY_RUN_DEFAULT` is on.
+//! Layout is absolute, in the original 1200x720 design pixels.
 //!
 //! Usage:
-//!   ek375-ui                                   run the app
+//!   ek375-ui                                   run the app (device service on)
+//!   ek375-ui --no-device                       run without the device service
+//!   ek375-ui --screenshot ... --live           screenshot with the live mirror (service off otherwise)
+//!   EK375_DRY_RUN=0|1                          override the dry-run default
 //!   ek375-ui --lang 1033                       start in another language (LCID)
 //!   ek375-ui --screenshot <screen> <out.png>   render one screen headlessly to a
 //!                                              1200x720 PNG and exit (see ui/tools/diff.py)
@@ -52,31 +57,48 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, shot: Option<Shot>, live_hz: Option<u32>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, shot: Option<Shot>, live_hz: Option<u32>, no_device: bool) -> Self {
         theme::install(&cc.egui_ctx);
         let (started, screen) = match shot.as_ref().map(|s| s.view) {
             Some(View::Screen(sc)) => (true, sc),
             _ => (false, Screen::CustomKey),
         };
-        let live = live_hz.map(|hz| live::Live::spawn(cc.egui_ctx.clone(), hz));
+        // The device service is always on in normal runs; screenshot runs only start it when
+        // asked (`--live`), so plain `--screenshot` output never depends on a keyboard.
+        let run_service = !no_device && (shot.is_none() || live_hz.is_some());
+        let live = run_service.then(|| live::Live::spawn(cc.egui_ctx.clone(), live_hz.unwrap_or(10)));
         Self { shared: Shared::new(&cc.egui_ctx, shot.is_some()), started, screen, shot, live }
     }
 
-    /// Small connection dot + label at the bottom-left; only drawn with `--live`.
+    /// Small connection dot + last command result at the bottom-left. Hidden in screenshot mode.
     fn live_indicator(&self, ctx: &egui::Context) {
-        use std::sync::atomic::Ordering;
-        let Some(live) = &self.live else { return };
-        let on = live.connected.load(Ordering::Relaxed);
+        if self.shot.is_some() {
+            return;
+        }
+        let Some(st) = live::status() else { return };
+        let on = st.connected;
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("live_ind")));
         let col = if on { Color32::from_rgb(0x3c, 0xd0, 0x5a) } else { Color32::from_gray(0x80) };
         p.circle_filled(egui::pos2(10.0, WIN_H - 10.0), 3.0, col);
-        p.text(
-            egui::pos2(18.0, WIN_H - 10.0),
-            egui::Align2::LEFT_CENTER,
-            if on { "Keyboard connected" } else { "No keyboard" },
-            egui::FontId::proportional(10.0),
-            Color32::from_gray(0xa0),
-        );
+        let mut text = String::from(if on { "Keyboard connected" } else { "No keyboard" });
+        if st.dry_run {
+            text.push_str("  [dry-run]");
+        }
+        let mut text_col = Color32::from_gray(0xa0);
+        if let Some(last) = &st.last {
+            // Show a result for a few seconds, then fall back to the plain connection text.
+            if last.at.elapsed() < std::time::Duration::from_secs(6) {
+                match &last.result {
+                    Ok(note) => text.push_str(&format!("  |  {}: {note}", last.cmd)),
+                    Err(e) => {
+                        text.push_str(&format!("  |  {} failed: {e}", last.cmd));
+                        text_col = Color32::from_rgb(0xe0, 0x70, 0x60);
+                    }
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+        }
+        p.text(egui::pos2(18.0, WIN_H - 10.0), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(10.0), text_col);
     }
 
     /// Screenshot driver: force 1 point = 1 pixel at exactly 1200x720, wait a few
@@ -193,6 +215,7 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut shot = None;
     let mut live_hz: Option<u32> = None;
+    let mut no_device = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -209,12 +232,13 @@ fn main() -> eframe::Result<()> {
                 i += 2;
             }
             "--live" => live_hz = Some(live_hz.unwrap_or(10)),
+            "--no-device" => no_device = true,
             "--live-hz" if i + 1 < args.len() => {
                 live_hz = Some(args[i + 1].parse().unwrap_or(10));
                 i += 1;
             }
             other => {
-                eprintln!("unknown argument {other:?}\nusage: ek375-ui [--lang LCID] [--live] [--live-hz N] [--screenshot <screen> <out.png>]");
+                eprintln!("unknown argument {other:?}\nusage: ek375-ui [--lang LCID] [--no-device] [--live-hz N] [--screenshot <screen> <out.png>]");
                 std::process::exit(2);
             }
         }
@@ -230,5 +254,5 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_position([20.0, 20.0]);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("EK375 Pro", options, Box::new(move |cc| Ok(Box::new(App::new(cc, shot, live_hz)))))
+    eframe::run_native("EK375 Pro", options, Box::new(move |cc| Ok(Box::new(App::new(cc, shot, live_hz, no_device)))))
 }

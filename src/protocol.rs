@@ -146,6 +146,7 @@ impl LightingEffect {
     }
 }
 
+/// Time-sync record of `0x28` (`0x437B20`, SPEC 5.10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeFields {
     pub year: u16,
@@ -154,9 +155,15 @@ pub struct TimeFields {
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
+    /// Byte 1 of the record: `LCDViewList::GetCurSel() + 1` in the original (the selected LCD
+    /// view; 0 when nothing is selected).
+    pub lcd_view: u8,
 }
 
 impl TimeFields {
+    /// 64-byte record, offsets from `0x437B20` (buffer base `ebp-0x48`):
+    /// `[0]=0, [1]=lcd_view, [2]=0x5A, [3]=year%2000 (div 0x7D0, remainder), [4]=month, [5]=day,
+    /// [6]=hour, [7]=minute, [8]=second, [62..64]=0x55AA`. (`wDayOfWeek` is not used.)
     pub fn data(&self) -> Result<[u8; MAX_FEATURE_PAYLOAD], ProtocolError> {
         if !(2000..=2255).contains(&self.year) {
             return Err(ProtocolError::InvalidField("year"));
@@ -171,13 +178,59 @@ impl TimeFields {
             return Err(ProtocolError::InvalidField("time"));
         }
         let mut data = [0u8; MAX_FEATURE_PAYLOAD];
-        data[0] = (self.year - 2000) as u8;
-        data[1] = 0x5A;
-        data[2] = self.month;
-        data[3] = self.day;
-        data[4] = self.hour;
-        data[5] = self.minute;
-        data[6] = self.second;
+        data[1] = self.lcd_view;
+        data[2] = 0x5A;
+        data[3] = (self.year % 2000) as u8;
+        data[4] = self.month;
+        data[5] = self.day;
+        data[6] = self.hour;
+        data[7] = self.minute;
+        data[8] = self.second;
+        data[62..64].copy_from_slice(&0x55AAu16.to_le_bytes());
+        Ok(data)
+    }
+}
+
+/// System-settings record of `0x17` (`0x436B20`, SPEC 5.9).
+///
+/// The original packs the state of its dialog controls into the record (buffer base `ebp-0x58`):
+/// `[1]` = game mode (`CCheckButton` `[this+0x4273c]`, string `gamemode`);
+/// only when game mode is on: `[2]` Alt+Tab disabled (`+0x42740`, `disable_alttab`),
+/// `[3]` Alt+F4 disabled (`+0x42744`, `disable_altf4`), `[4]` Windows key disabled
+/// (`+0x42748`, `disable_win`); `[5]` = `KeyLayerButton` (`+0x42398`) checked;
+/// `[6]` = `_wtoi` of the stored `sleep_light` setting; `[8]` = `MComboBox::GetCurData`
+/// of the response-time list (`+0x42708`, items carry data 1..=5); `[62..64]` = `0x55AA`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemSettings {
+    /// `[this+0x818]`: byte 2 of the `0x17` command report (not recovered; 0 is used).
+    pub flag: u8,
+    pub game_mode: bool,
+    pub disable_alt_tab: bool,
+    pub disable_alt_f4: bool,
+    pub disable_win: bool,
+    /// `KeyLayerButton` state (record byte 5). Not controlled from the settings screen.
+    pub layer_button: bool,
+    /// Stored `sleep_light` value (record byte 6). Not controlled from the settings screen.
+    pub sleep_light: u8,
+    /// Response-time list data, 1..=5 (record byte 8).
+    pub response: u8,
+}
+
+impl SystemSettings {
+    pub fn data(&self) -> Result<[u8; MAX_FEATURE_PAYLOAD], ProtocolError> {
+        if !(1..=5).contains(&self.response) {
+            return Err(ProtocolError::InvalidField("response time"));
+        }
+        let mut data = [0u8; MAX_FEATURE_PAYLOAD];
+        if self.game_mode {
+            data[1] = 1;
+            data[2] = self.disable_alt_tab as u8;
+            data[3] = self.disable_alt_f4 as u8;
+            data[4] = self.disable_win as u8;
+        }
+        data[5] = self.layer_button as u8;
+        data[6] = self.sleep_light;
+        data[8] = self.response;
         data[62..64].copy_from_slice(&0x55AAu16.to_le_bytes());
         Ok(data)
     }
@@ -253,12 +306,53 @@ mod tests {
             hour: 13,
             minute: 14,
             second: 15,
+            lcd_view: 1,
         };
         let data = time.data().unwrap();
-        assert_eq!(data[0], 26);
-        assert_eq!(data[1], 0x5A);
-        assert_eq!(data[2], 12);
-        assert_eq!(data[6], 15);
+        // Offsets from 0x437B20.
+        assert_eq!(&data[..9], &[0, 1, 0x5A, 26, 12, 4, 13, 14, 15]);
+        assert!(data[9..62].iter().all(|b| *b == 0));
         assert_eq!(&data[62..64], &[0xAA, 0x55]);
+    }
+
+    #[test]
+    fn time_year_is_remainder_mod_2000() {
+        let t = TimeFields { year: 2000, month: 1, day: 1, hour: 0, minute: 0, second: 0, lcd_view: 0 };
+        assert_eq!(t.data().unwrap()[3], 0);
+        assert!(TimeFields { year: 1999, ..t }.data().is_err());
+    }
+
+    fn settings() -> SystemSettings {
+        SystemSettings {
+            flag: 0,
+            game_mode: true,
+            disable_alt_tab: true,
+            disable_alt_f4: false,
+            disable_win: true,
+            layer_button: false,
+            sleep_light: 0,
+            response: 3,
+        }
+    }
+
+    #[test]
+    fn settings_record_layout() {
+        let d = settings().data().unwrap();
+        assert_eq!(&d[..9], &[0, 1, 1, 0, 1, 0, 0, 0, 3]);
+        assert!(d[9..62].iter().all(|b| *b == 0));
+        assert_eq!(&d[62..64], &[0xAA, 0x55]);
+    }
+
+    #[test]
+    fn settings_sub_flags_are_ignored_without_game_mode() {
+        let d = SystemSettings { game_mode: false, ..settings() }.data().unwrap();
+        assert_eq!(&d[..5], &[0, 0, 0, 0, 0]);
+        assert_eq!(d[8], 3);
+    }
+
+    #[test]
+    fn settings_response_must_be_1_to_5() {
+        assert!(SystemSettings { response: 0, ..settings() }.data().is_err());
+        assert!(SystemSettings { response: 6, ..settings() }.data().is_err());
     }
 }

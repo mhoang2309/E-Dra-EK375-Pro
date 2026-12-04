@@ -355,45 +355,66 @@ Implementation: `0x436B20`.
 00 04 02 ...
 ```
 
-Settings data record:
+Full sequence (`0x436B20`, buffer base `ebp-0x58`; all with device index
+`[this+0x850]`): `04 18` begin; `04 17` with **byte 2 = `[this+0x818]`** and byte 8 = 1; the 64-byte
+settings record; `04 02` commit. No `0xF0`. Called from the dialog message handler (case 7) and
+after every game-mode/Alt+Tab/Alt+F4/Win check-box click (`0x436ACE`).
 
-| Offset | Meaning |
-|---|---|
-| `0` | key/lock state 0 |
-| `1` | key/lock state 1 |
-| `2` | configured flag `[device+0x818]` |
-| `3` | key/lock state 2 |
-| `4` | key/lock state 3 |
-| `5..61` | zero |
-| `62..63` | `0x55AA` marker |
+Settings data record (**corrected**: the earlier "GetKeyState lock-key" reading was wrong; the
+bytes are dialog control states, `CCheckButton::GetCheck` = IAT `0x557960`):
 
-The driver reads lock-key states via `GetKeyState`-style calls and packs them
-into bytes 0..4. Exact semantics of each flag are unknown.
+| Offset | Meaning | Source |
+|---|---|---|
+| `0` | 0 | |
+| `1` | game mode on | check `[this+0x4273c]` (config key `gamemode`) |
+| `2` | Alt+Tab disabled | check `[+0x42740]` (`disable_alttab`); 0 unless game mode on |
+| `3` | Alt+F4 disabled | check `[+0x42744]` (`disable_altf4`); 0 unless game mode on |
+| `4` | Windows key disabled | check `[+0x42748]` (`disable_win`); 0 unless game mode on |
+| `5` | `KeyLayerButton` checked | `[+0x42398]`, `KeyLayerButton::GetCheck` (not on the settings screen) |
+| `6` | `sleep_light` value | `_wtoi` of the stored setting `sleep_light` (config lookup `0x401BE0`) |
+| `7` | 0 | |
+| `8` | response time | `MComboBox::GetCurData` of `[+0x42708]`; items added with data 1..5 (`0x43FFD1..0x440032`), initial `SetCurSel(2)` |
+| `9..61` | zero | |
+| `62..63` | `0x55AA` marker | |
+
+Order evidence for the four check boxes: creation `0x44064F/0x44070A/0x4407C5/0x440860`, and the
+config load at `0x436900..0x436AC0` sets them from `gamemode`, `disable_alttab`, `disable_altf4`,
+`disable_win` in that order; when game mode is off the other three are cleared and disabled.
+
+Rust: `SystemSettings::data` / `Device::apply_system_settings` (exact bytes unit-tested).
+**Unresolved, so `0x17` is dry-run only** (`live::SYSTEM_SETTINGS_REAL_SEND`): byte 5 and byte 6
+(state outside the settings screen), the command flag `[this+0x818]` (0 assumed).
 
 ### 5.10 `0x28` — time/date sync
 
 Implementation: `0x437B20`.
 
 ```text
+00 04 18 ...                        ; begin (device index 0x0A)
 00 04 28 ... 00 01 ...              ; byte 8 = 1
 <64-byte time data>
-00 04 02 ...
+00 04 02 ...                        ; commit, no 0xF0
 ```
 
-Time data record:
+Time data record (**corrected** against `0x437B20`, buffer base `ebp-0x48`; the previous table was
+shifted by one byte and used `year / 2000`; the code does `div 0x7D0` and stores the *remainder*):
 
 | Offset | Meaning |
 |---|---|
-| `0` | `year / 2000` (byte) |
-| `1` | `0x5A` |
-| `2` | month |
-| `3` | day |
-| `4` | hour |
-| `5` | minute |
-| `6` | second |
+| `0` | 0 |
+| `1` | `LCDViewList::GetCurSel() + 1` (selected LCD view; 0 if none; the UI sends 1) |
+| `2` | `0x5A` |
+| `3` | `year % 2000` |
+| `4` | month |
+| `5` | day |
+| `6` | hour |
+| `7` | minute |
+| `8` | second (`wDayOfWeek` unused) |
+| `9..61` | zero |
 | `62..63` | `0x55AA` marker |
 
-The time is obtained with the Windows local-time API and packed as above. This
+Rust: `TimeFields::data` / `Device::sync_time`. The original also sends it once after connecting.
+The time is obtained with the Windows local-time API (`GetLocalTime`) and packed as above. This
 function passes device index `0x0A` instead of the normal `[device+0x850]` in
 its `0x456E40` calls; this likely targets the LCD/clock HID collection.
 

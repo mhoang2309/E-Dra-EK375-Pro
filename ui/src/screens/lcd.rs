@@ -1,6 +1,6 @@
 //! TFT / LCD screen (reference: docs/ref-screens/05_lcd.png).
-//! Frame list, GIF canvas, filmstrip, text bar and colour panel. No device I/O: every control
-//! only changes local state.
+//! Frame list, GIF canvas, filmstrip, text bar and colour panel. Only "Hiệu chỉnh thời gian"
+//! talks to the device (time sync via `live::send`); every other control only changes local state.
 use crate::widgets::skin::Backdrop;
 use crate::gditext;
 use super::Shared;
@@ -444,6 +444,10 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     for (i, (y, h, label, enabled, solid)) in btns.iter().enumerate() {
         let r = Rect::from_min_size(pos2(if *solid { 961.0 } else { 960.0 }, *y), vec2(if *solid { 213.0 } else { 215.0 }, *h));
         let resp = ui.interact(r, id.with(("btn", i)), Sense::click());
+        // "Hiệu chỉnh thời gian" (kb 827): sync the keyboard clock (0x28) via the device service.
+        if i == 0 && resp.clicked() && !s.frozen {
+            crate::live::send(crate::live::DeviceCmd::SyncTime(None));
+        }
         let hv = *enabled && s.hovered(&resp);
         if *solid {
             p.rect_filled(r, Rounding::same(3.0), Color32::from_rgb(90, 90, 89));

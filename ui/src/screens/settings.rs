@@ -295,7 +295,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 
     gditext::text(&p, pos2(83.0_f32, 194.0_f32), Align2::LEFT_CENTER, &kb(402), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
     let times = vec!["1".to_owned(), "2".to_owned(), "3".to_owned(), "4".to_owned(), "5".to_owned()];
-    dropdown(ui, rect(80.0_f32, 210.0_f32, 200.0_f32, 30.0_f32), "response", &times);
+    let response = dropdown(ui, rect(80.0_f32, 210.0_f32, 200.0_f32, 30.0_f32), "response", &times);
 
     checkbox(ui, rect(80.0_f32, 356.0_f32, 18.0_f32, 18.0_f32), "autostart", false);
     let p = ui.painter().clone();
@@ -314,10 +314,32 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         ("Alt + F4".to_owned(), 574.0_f32, false),
         ("Windows Key".to_owned(), 609.0_f32, false),
     ];
+    let mut row_on = [false; 4];
     for (i, (label, y, default)) in rows.into_iter().enumerate() {
-        checkbox(ui, rect(510.0_f32, y - 8.0_f32, 18.0_f32, 18.0_f32), &format!("row{i}"), default);
+        row_on[i] = checkbox(ui, rect(510.0_f32, y - 8.0_f32, 18.0_f32, 18.0_f32), &format!("row{i}"), default);
         let p = ui.painter().clone();
         gditext::text(&p, pos2(363.0_f32, y), Align2::LEFT_CENTER, label, theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
         gditext::text(&p, pos2(539.0_f32, y), Align2::LEFT_CENTER, kb(120), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
+    }
+
+    // Device sync: rows are game mode / Alt+Tab / Alt+F4 / Windows key (original control order
+    // `[+0x4273c..+0x42748]`, SPEC 5.9). The first frame only records the baseline; every later
+    // change sends one `0x17` through the device service (which dry-runs it for now).
+    let now = (row_on, response as u8 + 1);
+    let last: Option<([bool; 4], u8)> = ui.data(|d| d.get_temp(ui.id().with("sent_settings")));
+    if last != Some(now) {
+        ui.data_mut(|d| d.insert_temp(ui.id().with("sent_settings"), now));
+        if last.is_some() && !s.frozen {
+            crate::live::send(crate::live::DeviceCmd::SystemSettings(ek375::protocol::SystemSettings {
+                flag: 0,
+                game_mode: row_on[0],
+                disable_alt_tab: row_on[1],
+                disable_alt_f4: row_on[2],
+                disable_win: row_on[3],
+                layer_button: false,
+                sleep_light: 0,
+                response: now.1,
+            }));
+        }
     }
 }
