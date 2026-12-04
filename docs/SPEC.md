@@ -417,6 +417,13 @@ Implementation: `0x42D960`.
 The earlier implementation treated the status echo as payload chunk 0, which is
 why records 0..2 looked like the request.
 
+End of read (`0x42DB25` -> `0x456E40` with verify=1; implemented in
+`hid::feature_read_with`): `Sleep(d)`, SetFeature `00 04 02 00 ..`, `Sleep(d)`, GET;
+if `data[3] == 0xFF` SetFeature the same report once more, `Sleep(d)`, GET; success
+needs `data[3] == 1`. `d` is `[this+0x850]` (not recovered; 5 ms used). With this
+terminator the cable keyboard sustained 17.0 reads/s (57-60 ms per read, 170 reads in
+10 s, 0 errors), versus 0.5 reads/s without it.
+
 Hardware findings (cable keyboard, 2026-12-04): the status chunk is
 `04 F5 00 01 ...` when ready and `04 F5 00 FF ...` when the device is not ready.
 The original waits `Sleep(3)` before and `Sleep(10)` after the SetFeature and does

@@ -479,56 +479,211 @@ impl Transport for HidTransport {
     }
 
     /// Send the request as a feature report, then read the response (SPEC 5.11;
-    /// IOCTL 0xB0192): one status/echo chunk (`data[3] == 1` = ready, discarded), then
-    /// always 9 chunks of 64 bytes, as the original `0x4572B0` does.
+    /// IOCTL 0xB0192) exactly like the original `0x4572B0` + `0x42D960`; see
+    /// [`feature_read_with`].
     fn feature_read(
         &mut self,
         request: &[u8; 65],
         response: &mut [u8],
     ) -> Result<usize, TransportError> {
-        let dev = self.feature_dev()?;
-        let trace = trace_on();
-        dev.send_feature(request)?;
+        feature_read_with(self.feature_dev()?, request, response)
+    }
+}
+
+/// Minimal feature-report I/O used by the 0xF5 read sequence (mockable).
+trait FeatureIo {
+    fn send(&self, report: &[u8]) -> Result<(), TransportError>;
+    fn get(&self, buf: &mut [u8]) -> Result<usize, TransportError>;
+}
+
+impl FeatureIo for Chan {
+    fn send(&self, report: &[u8]) -> Result<(), TransportError> {
+        self.send_feature(report)
+    }
+    fn get(&self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        self.get_feature(buf)
+    }
+}
+
+/// `Sleep` value the original passes to `0x456E40` for the end-of-read report
+/// (`[this+0x850]`, not recovered from the binary; 5 ms is the constant the 0x20 path uses).
+const END_DELAY: Duration = Duration::from_millis(5);
+
+/// The original's 0xF5 read transaction:
+///
+/// 1. `Sleep(3)`, SetFeature(request), `Sleep(10)` (`0x4572B0`)
+/// 2. one status GET, which must have `data[3] == 1` (the echo `04 F5 00 01 ..`), discarded
+/// 3. 9 GETs of 64 bytes (`Sleep(3)` before each) = payload
+/// 4. end of transaction (`0x42DB25`, via `0x456E40` with verify): `Sleep(d)`,
+///    SetFeature(`00 04 02 00 ..`), `Sleep(d)`, GET; if `data[3] == 0xFF` SetFeature the same
+///    report once more, `Sleep(d)`, GET again; success needs `data[3] == 1`.
+///
+/// Nothing else is written. Any unexpected status is an error.
+fn feature_read_with(
+    dev: &dyn FeatureIo,
+    request: &[u8; 65],
+    response: &mut [u8],
+) -> Result<usize, TransportError> {
+    let trace = trace_on();
+    let status = |buf: &[u8; 65], n: usize| -> u8 {
+        let data = if n > 64 { &buf[1..n] } else { &buf[..n] };
+        if data.len() > 3 { data[3] } else { 0 }
+    };
+
+    std::thread::sleep(Duration::from_millis(3));
+    dev.send(request)?;
+    std::thread::sleep(Duration::from_millis(10));
+
+    let mut buf = [0u8; 65];
+    let n = dev.get(&mut buf)?;
+    if trace {
+        eprintln!("status n={n} {:02X?}", &buf[..12]);
+    }
+    if status(&buf, n) != 1 {
+        return Err(TransportError::Io(format!(
+            "0xF5 not ready: status byte 0x{:02X}",
+            status(&buf, n)
+        )));
+    }
+
+    let mut total = 0;
+    for _ in 0..9 {
+        std::thread::sleep(Duration::from_millis(3));
+        let mut buf = [0u8; 65];
+        let n = dev.get(&mut buf)?;
         if trace {
-            eprintln!("sent request");
+            eprintln!("chunk n={n} {:02X?}", &buf[..]);
         }
-        std::thread::sleep(FEATURE_GAP);
+        // The report id byte comes first when id 0 is used.
+        let data = if n > 64 { &buf[1..n] } else { &buf[..n] };
+        let take = data.len().min(64).min(response.len() - total.min(response.len()));
+        response[total..total + take].copy_from_slice(&data[..take]);
+        total += take;
+    }
 
-        let mut ready = false;
-        for _ in 0..10 {
-            let mut buf = [0u8; 65];
-            let n = dev.get_feature(&mut buf)?;
-            if trace {
-                eprintln!("status n={n} {:02X?}", &buf[..12]);
-            }
-            let data = if n > 64 { &buf[1..n] } else { &buf[..n] };
-            if data.len() > 3 && data[3] == 1 {
-                ready = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if !ready {
-            return Err(TransportError::Timeout);
-        }
+    let mut end = [0u8; 65];
+    end[1] = 0x04;
+    end[2] = 0x02;
+    std::thread::sleep(END_DELAY);
+    dev.send(&end)?;
+    std::thread::sleep(END_DELAY);
+    let mut buf = [0u8; 65];
+    let n = dev.get(&mut buf)?;
+    let mut st = status(&buf, n);
+    if st == 0xFF {
+        dev.send(&end)?;
+        std::thread::sleep(END_DELAY);
+        let mut buf = [0u8; 65];
+        let n = dev.get(&mut buf)?;
+        st = status(&buf, n);
+    }
+    if trace {
+        eprintln!("end status 0x{st:02X}");
+    }
+    if st != 1 {
+        return Err(TransportError::Io(format!(
+            "0xF5 end-of-read not acknowledged: status 0x{st:02X}"
+        )));
+    }
+    Ok(total)
+}
 
-        let mut total = 0;
-        for _ in 0..9 {
-            if total + 64 > response.len() {
-                break;
-            }
-            let mut buf = [0u8; 65];
-            let n = dev.get_feature(&mut buf)?;
-            if trace {
-                eprintln!("chunk n={n} {:02X?}", &buf[..]);
-            }
-            // The report id byte comes first when id 0 is used.
-            let data = if n > 64 { &buf[1..n] } else { &buf[..n] };
-            let take = data.len().min(64);
-            response[total..total + take].copy_from_slice(&data[..take]);
-            total += take;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Scripted device: records every SetFeature and answers GETs from a queue.
+    struct Mock {
+        sent: RefCell<Vec<Vec<u8>>>,
+        gets: RefCell<std::collections::VecDeque<[u8; 65]>>,
+    }
+
+    impl FeatureIo for Mock {
+        fn send(&self, report: &[u8]) -> Result<(), TransportError> {
+            self.sent.borrow_mut().push(report.to_vec());
+            Ok(())
         }
-        Ok(total)
+        fn get(&self, buf: &mut [u8]) -> Result<usize, TransportError> {
+            let next = self.gets.borrow_mut().pop_front().ok_or(TransportError::Timeout)?;
+            buf.copy_from_slice(&next);
+            Ok(65)
+        }
+    }
+
+    fn status(flag: u8) -> [u8; 65] {
+        let mut b = [0u8; 65];
+        b[1] = 0x04;
+        b[2] = 0xF5;
+        b[4] = flag;
+        b
+    }
+
+    fn mock(end_flags: &[u8]) -> Mock {
+        let mut gets = std::collections::VecDeque::new();
+        gets.push_back(status(1));
+        for chunk in 0..9u8 {
+            let mut b = [0u8; 65];
+            b[1..].fill(chunk + 1);
+            gets.push_back(b);
+        }
+        for f in end_flags {
+            gets.push_back(status(*f));
+        }
+        Mock { sent: RefCell::new(Vec::new()), gets: RefCell::new(gets) }
+    }
+
+    fn request() -> [u8; 65] {
+        let mut r = [0u8; 65];
+        r[1] = 0x04;
+        r[2] = 0xF5;
+        r[9] = 9;
+        r
+    }
+
+    #[test]
+    fn read_sequence_is_request_status_nine_chunks_then_end_report() {
+        let m = mock(&[1]);
+        let mut out = [0u8; 576];
+        assert_eq!(feature_read_with(&m, &request(), &mut out).unwrap(), 576);
+        let sent = m.sent.borrow();
+        assert_eq!(sent.len(), 2, "only the request and one 0x02 end report are written");
+        assert_eq!(sent[0][..3], [0, 0x04, 0xF5]);
+        assert_eq!(sent[1][..3], [0, 0x04, 0x02]);
+        assert!(sent[1][3..].iter().all(|b| *b == 0));
+        assert!(m.gets.borrow().is_empty(), "all queued reads consumed");
+        // status echo is skipped; chunk k carries byte value k+1
+        assert_eq!(out[0], 1);
+        assert_eq!(out[64], 2);
+        assert_eq!(out[575], 9);
+    }
+
+    #[test]
+    fn end_report_is_resent_once_when_device_is_busy() {
+        let m = mock(&[0xFF, 1]);
+        let mut out = [0u8; 576];
+        feature_read_with(&m, &request(), &mut out).unwrap();
+        let sent = m.sent.borrow();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1], sent[2]);
+    }
+
+    #[test]
+    fn unacknowledged_end_report_is_an_error() {
+        let m = mock(&[0xFF, 0xFF]);
+        let mut out = [0u8; 576];
+        assert!(feature_read_with(&m, &request(), &mut out).is_err());
+        assert_eq!(m.sent.borrow().len(), 3, "no more than one resend");
+    }
+
+    #[test]
+    fn not_ready_status_stops_before_reading_payload() {
+        let mut m = mock(&[]);
+        m.gets.get_mut().clear();
+        m.gets.get_mut().push_back(status(0xFF));
+        let mut out = [0u8; 576];
+        assert!(feature_read_with(&m, &request(), &mut out).is_err());
+        assert_eq!(m.sent.borrow().len(), 1);
     }
 }
 
