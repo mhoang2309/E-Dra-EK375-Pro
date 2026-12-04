@@ -1,0 +1,598 @@
+# EK375 Pro HID Protocol Specification
+
+Status: protocol of the E-Dra EK375 Pro keyboard as used by its Windows
+configuration software (`DeviceDriver.exe`).
+
+This document describes the USB HID protocol as used by the vendor
+software. Hex values such as `0x456E40` name routines of that software and are kept as
+cross-references.
+
+## 1. Device identity
+
+| Field | Value |
+|---|---|
+| XML identity | `RKGK890` |
+| USB VID | `0x05AC` |
+| USB PID | `0x024F` |
+| Product name | `Gaming Keyboard` |
+| Device type | `1` |
+| HID interface class | `HIDClass` |
+
+The driver enumerates HID interfaces with SetupAPI, filters the device class
+string to `HIDClass`, opens each interface path with `CreateFileA`, and keeps
+the interface whose feature report length is `0x41` (65 bytes). It also expects
+an output report length of `0x1001` (4097 bytes) for firmware/LED-image paths.
+
+Relevant functions:
+
+| Address | Purpose |
+|---|---|
+| `0x458090` | Load `hid.dll` and resolve HID exports dynamically |
+| `0x4581A0` | Enumerate HID interfaces, build device list |
+| `0x457960` | Match VID/PID/product name against configured device list |
+| `0x457570` | High-level open: enumerate, match, open interface, build device object |
+| `0x458620` | Low-level open: `CreateFileA`, `HidD_GetPreparsedData`, `HidP_GetCaps`, allocate buffers |
+| `0x458010` | Close/free low-level HID object |
+
+Low-level HID object layout (`0x38` bytes, allocated in `0x458620`):
+
+| Offset | Size | Meaning |
+|---|---|---|
+| `+0x00` | 4 | `HANDLE` from `CreateFileA` |
+| `+0x04` | 4 | device index (starts at 1) |
+| `+0x08` | 2 | `OutputReportByteLength` |
+| `+0x0C` | 4 | `InputReportByteLength` |
+| `+0x10` | 2 | `FeatureReportByteLength` |
+| `+0x14` | 4 | event handle for overlapped I/O |
+| `+0x18` | 4 | reserved |
+| `+0x1C` | 4 | reserved |
+| `+0x20` | 4 | input buffer (`InputReportByteLength` bytes) |
+| `+0x24` | 16 | `OVERLAPPED` |
+| `+0x34` | 4 | manual-reset event handle |
+
+## 2. Report framing
+
+### 2.1 Feature reports
+
+All feature reports written by the transport helpers have **report ID `0x00`**.
+The helpers zero a 65-byte local buffer, copy up to 64 bytes of caller data to
+`buffer + 1`, then call `HidD_SetFeature(handle, buffer, 0x41)`.
+
+Consequences:
+
+- On the wire, byte 0 is always `0x00`.
+- The caller's first data byte appears at wire byte 1.
+- A command packet is therefore:
+
+```text
+wire:  00 04 <opcode> <args...>
+       ^  ^  ^
+       |  |  +-- command byte
+       |  +----- constant command marker 0x04
+       +-------- HID report ID
+```
+
+`0x04` is **not** the report ID and **not** a length; it is the fixed command
+marker. Earlier notes that called it "report ID 4" were incorrect.
+
+### 2.2 Feature data transfers
+
+`0x456E40` (write feature data, optional verify) and `0x4570D0` (bulk feature
+write) split arbitrary data into 64-byte chunks:
+
+```text
+for each 64-byte chunk:
+    report[0] = 0x00
+    report[1..64] = chunk
+    HidD_SetFeature(handle, report, 0x41)
+    Sleep(2)
+```
+
+`0x456E40` additionally supports a verify/read step through
+`DeviceIoControl`; `0x4570D0` uses a 100 ms overall timeout.
+
+### 2.3 Output reports
+
+`0x4571F0` sends 4096-byte payloads:
+
+```text
+report[0] = 0x00
+report[1..4096] = payload
+WriteFile(handle, report, 0x1001)
+```
+
+The output report is used for LED/animation bulk data. After writing, the
+driver reads one input report.
+
+### 2.4 Input reports
+
+Input reports are 4 bytes:
+
+```text
+[0x05, 0xA5, b2, b3]
+```
+
+The read worker posts window message `0x445`:
+
+- `wParam = b2`
+- `lParam = b3`
+
+The first two bytes are a fixed event marker. The meaning of `b2`/`b3` is still
+unknown; likely key/consumer event data.
+
+### 2.5 Low-level transport functions
+
+| Address | Signature / behavior |
+|---|---|
+| `0x4587C0` | `write_output_report(handle, data, len)`; WriteFile; 4097-byte buffer |
+| `0x4588B0` | `read_input_report(handle, timeout=0x12C)`; overlapped ReadFile |
+| `0x4589F0` | `HidD_SetFeature(handle, buffer, 0x41)` thunk |
+| `0x456E40` | `feature_write(data, len, dev, path?, wait)`; chunks + optional verify; `ret 0x14` |
+| `0x4570D0` | `bulk_feature_write(data, len, dev)`; 64-byte chunks; `ret 0xC` |
+| `0x4571F0` | `output_write(data, len, dev)`; 4096-byte payload; `ret 8` |
+| `0x4572B0` | `feature_read(command, request_len, dev)`; SetFeature then DeviceIoControl IOCTL `0x000B0192`; `ret 0xC` |
+| `0x457900` | Resolve low-level device object by device index |
+| `0x458A20` | `DeviceIoControl` wrapper |
+
+The global singleton at `[0x596128]` owns HID state; each high-level device
+stores its low-level object at `[device + 0x28]`.
+
+## 3. Command lifecycle
+
+A typical write operation is:
+
+```text
+feature_write([04, 18, 0...])          ; begin transaction
+feature_write(<payload chunks>)        ; command-specific data
+feature_write([04, 02, 0...])          ; commit
+feature_write([04, F0, 0...])          ; finalize (some commands)
+```
+
+Some commands do not use `0x18`/`0x02`/`0xF0`; see the command table.
+
+## 4. Command table
+
+All opcodes are wire byte 2 (caller byte 1). Unless noted, the command report is
+65 bytes with all unused bytes zero.
+
+| Opcode | Direction | Meaning | Payload / notes |
+|---|---|---|---|
+| `0x02` | write | Commit / end transaction | No arguments |
+| `0x11` | write | Upload base-layer key map | `byte[8]=9`; then `0x2B6` bytes of key table; then `0x02`, `0xF0` |
+| `0x13` | write | Lighting effect configuration | `byte[8]=1`; then 64-byte effect data report; then `0x02`, `0xF0` |
+| `0x15` | write | LCD data transfer | `byte[8]=chunk_count`; then LCD data; then `0x02` |
+| `0x17` | write | System settings | `byte[2]=flag`, `byte[8]=1`; then 64-byte settings report; then `0x02` |
+| `0x18` | write | Begin transaction | No arguments |
+| `0x19` | write | Begin LCD update | No arguments |
+| `0x20` | write | Upload per-key RGB table | `byte[8]=3` or `8`; data length `0x200` or `0xC0`; then `0x02` |
+| `0x23` | write | Upload custom-light color table | `byte[8]=3` or `9`; data length `0x240` or `0xC0`; then `0x02`, `0xF0` |
+| `0x27` | write | Upload FN-layer key map | `byte[8]=9`; then `0x2AC` bytes of key table; then `0x02`, `0xF0` |
+| `0x28` | write | Time/date sync | `byte[8]=1`; then 64-byte time report; then `0x02` |
+| `0x72` | write | Upload LED animation | `byte[2]=frame_count`, `byte[9..10]=chunk_count`; then 4096-byte output chunks; then `0x02` |
+| `0xF0` | write | Finalize | No arguments |
+| `0xF5` | read | Read per-key colors | `byte[8]=3` or `9`; response is 9 × 64 bytes |
+
+## 5. Command details
+
+### 5.1 `0x18` / `0x02` / `0xF0`
+
+Empty 65-byte feature reports:
+
+```text
+00 04 18 00 ... 00
+00 04 02 00 ... 00
+00 04 F0 00 ... 00
+```
+
+`0x18` opens an update window, `0x02` commits, `0xF0` finalizes. Some commands
+omit `0xF0`.
+
+### 5.2 `0x11` — base key map
+
+Implementation: `0x416400` (function start), actual send loop at `0x416750`.
+
+```text
+00 04 11 00 00 00 00 00 09 00 ...   ; byte 8 = 9
+<0x2B6 bytes key table, 64-byte chunks>
+00 04 02 ...
+00 04 F0 ...
+```
+
+Key table source buffer is `0x30C` bytes, zeroed before filling. The driver
+sends only `0x2B6` bytes of it. Observed marker `0x55AA` at table offset
+`0x23E`.
+
+Key entry layout is 4 bytes, indexed by key slot:
+
+| Byte | Meaning |
+|---|---|
+| `+0` | action type |
+| `+1` | parameter low |
+| `+2` | parameter high |
+| `+3` | extra / modifier |
+
+Entry action types:
+
+| Type | Meaning (observed) |
+|---|---|
+| `1` | Keyboard key; bytes `+1..+2` hold a 16-bit key code |
+| `2` | Mouse/system action; bytes `+1..+2` hold a 16-bit code (e.g. `0x0708`, `0x0808`, `0x2B04`) |
+| `3` | Consumer/system key; byte `+1` holds a code (`0xCD`, `0xB7`, `0xB6`, `0xB5`, `0xE9`, `0xEA`, `0xE2`) |
+| `5` | Hotkey/compound action; byte `+1` = `2` or `3`, byte `+2` = subtype |
+| `6` | Macro playback; byte `+1` holds macro slot index |
+| `7` | Extended action; bytes `+1..+3` hold parameters |
+
+The table trailer and the meaning of the final `0x78` bytes are not yet
+documented. The exact conversion from XML macro item types is in
+section 6.
+
+### 5.3 `0x27` — FN-layer key map
+
+Implementation: `0x416F30`.
+
+```text
+00 04 27 00 00 00 00 00 09 00 ...   ; byte 8 = 9
+<0x2AC bytes key table, 64-byte chunks>
+00 04 02 ...
+00 04 F0 ...
+```
+
+Same 4-byte key entry format as `0x11`. Marker `0x55AA` at table offset
+`0x23E`. The FN table is `0x2AC` bytes, i.e. 10 bytes shorter than the base
+table.
+
+### 5.4 `0x13` — lighting effect configuration
+
+Implementation: `0x42D290` and `0x42D7C0`.
+
+```text
+00 04 13 00 00 00 00 00 01 00 ...   ; byte 8 = 1
+<64-byte effect data>
+00 04 02 ...
+00 04 F0 ...
+```
+
+Effect data record (64 bytes after report ID):
+
+| Offset | Meaning |
+|---|---|
+| `0` | effect/mode id (e.g. `0x01`, `0x80`) |
+| `1..7` | effect parameters |
+| `8..13` | zero in observed packets |
+| `14..15` | `0x55AA` marker |
+
+`0x42D7C0` is a variant with `byte[0]=0x80`, `byte[9..10]=0x0505`, and
+parameters at `1..3` and `4`; it is called after `0x23` to select the custom
+effect.
+
+The meaning of each parameter depends on the effect id. Not yet fully mapped.
+
+### 5.5 `0x23` — custom-light color table
+
+Implementation: `0x42D440`.
+
+```text
+00 04 23 00 00 00 00 00 <3|9> ...   ; byte 8 = 3 or 9
+<0x240 or 0xC0 bytes color table>
+00 04 02 ...
+00 04 F0 ...
+```
+
+Full-size variant (`[device+0x83E] != 0`): 4-byte color entries
+`[index, R, G, B]`, data length `0x240`, marker `0x55AA` at offset `0x23E`.
+
+Small variant: one byte per key, data length `0xC0`, marker at offset `0xBE`.
+
+After the commit, the driver calls `0x42D7C0` to select the custom effect.
+
+### 5.6 `0x20` — per-key RGB table
+
+Implementation: `0x4357C0` and `0x427C40`.
+
+```text
+00 04 20 ... 00 <3|8> ...           ; byte 8 = 3 or 8
+<0x200 or 0xC0 bytes RGB table, 64-byte chunks via 0x4570D0>
+00 04 02 ...
+```
+
+The driver builds the table from the per-key lighting list and sends it with
+`0x4570D0` (report ID 0, 64-byte chunks). `0x200` bytes for the full variant,
+`0xC0` for the small variant. `0x4357C0` also reads key records from
+`0x56BC80..0x56BD0A` and `0x596440..0x59649C`.
+
+### 5.7 `0x72` — LED animation upload
+
+Implementation: `0x4237A0`.
+
+Command header (before report-ID shift):
+
+```text
+byte 0..1 : 04 72
+byte 2    : frame_count
+byte 3..8 : 0
+byte 9    : chunk_count high byte
+byte 10   : chunk_count low byte
+byte 11..63: 0
+```
+
+`chunk_count = ceil((frame_count * 0x7800 + 0x100) / 0x1000)`.
+
+Data payload:
+
+```text
++0x000 : 0x100-byte frame header
+         byte 0 = frame count
+         byte 1..frame_count = per-frame delay
++0x100 : frame 0, 0x7800 bytes RGB565, 160 x 96 pixels
++0x7900: frame 1, ...
+```
+
+The data is sent in 4096-byte output reports via `0x4571F0` (report ID 0 +
+4096 payload). After all chunks, send `0x02`.
+
+### 5.8 `0x19` / `0x15` — LCD content
+
+Implementation: `0x42F9A0`.
+
+```text
+00 04 19 ...                        ; begin LCD update
+00 04 15 ... 00 <chunk_count> ...   ; byte 8 = chunk count
+<LCD data, 64-byte chunks>
+00 04 02 ...
+```
+
+The driver builds a `0xE00`-byte LCD bitmap/glyph buffer from text lines, using
+Unicode-to-font lookup at `0x4598B0`. The exact glyph packing and the extra
+padding around the `0x55AA` marker are not yet documented.
+
+### 5.9 `0x17` — system settings
+
+Implementation: `0x436B20`.
+
+```text
+00 04 17 00 <flag> ... 00 01 ...    ; byte 2 = flag, byte 8 = 1
+<64-byte settings data>
+00 04 02 ...
+```
+
+Settings data record:
+
+| Offset | Meaning |
+|---|---|
+| `0` | key/lock state 0 |
+| `1` | key/lock state 1 |
+| `2` | configured flag `[device+0x818]` |
+| `3` | key/lock state 2 |
+| `4` | key/lock state 3 |
+| `5..61` | zero |
+| `62..63` | `0x55AA` marker |
+
+The driver reads lock-key states via `GetKeyState`-style calls and packs them
+into bytes 0..4. Exact semantics of each flag are unknown.
+
+### 5.10 `0x28` — time/date sync
+
+Implementation: `0x437B20`.
+
+```text
+00 04 28 ... 00 01 ...              ; byte 8 = 1
+<64-byte time data>
+00 04 02 ...
+```
+
+Time data record:
+
+| Offset | Meaning |
+|---|---|
+| `0` | `year / 2000` (byte) |
+| `1` | `0x5A` |
+| `2` | month |
+| `3` | day |
+| `4` | hour |
+| `5` | minute |
+| `6` | second |
+| `62..63` | `0x55AA` marker |
+
+The time is obtained with the Windows local-time API and packed as above. This
+function passes device index `0x0A` instead of the normal `[device+0x850]` in
+its `0x456E40` calls; this likely targets the LCD/clock HID collection.
+
+### 5.11 `0xF5` — read per-key colors
+
+Implementation: `0x42D960`.
+
+```text
+00 04 F5 ... 00 <3|9> ...           ; byte 8 = 3 or 9
+```
+
+`0x4572B0` sends the command, then reads a response through IOCTL
+`0x000B0192`. The response is read in up to 9 chunks of 64 bytes (576 bytes
+total, 144 4-byte records).
+
+Full-size response record (4 bytes):
+
+```text
+[?] [B] [G] [R]
+```
+
+`0x42D960` reads bytes `record+1`, `record+2`, `record+3` as B, G, R and
+reconstructs `0xRRGGBB`. Small variant response is one byte per key
+(brightness), expanded to gray RGB.
+
+After reading, send `0x02` commit.
+
+## 6. Key-action encoding
+
+`0x416400` converts each configured action record (`+0x18` = type,
+`+0x1C` = subtype, `+0x20`/`+0x24` = parameters) into a 4-byte entry.
+The entry is `[action_type, param_lo, param_hi, extra]`.
+
+| Record type | Entry bytes | Notes |
+|---|---|---|
+| `1` | `05 03 00 00` | Later adjusted by `0x41BD50` using the key name |
+| `2` | `02 ... ... ...` | Subtype `F1`/`F2`/`F3`: byte 2 = first char, byte 3 = subtype; `D3`: byte 2 = `0xD3`; subtypes `E0..E7`: byte 1/2 = resolved codes |
+| `3` | `06 <slot> <b20> <b24>` | Macro slot; `slot` is the index in the macro list |
+| `4` | none | Ignored |
+| `5` | `01 <lo> <hi> 00` | Keyboard key; subtype mapping below |
+| `6` | `03 <code> 00 00` | Consumer/system key; subtype mapping below |
+| `7` | `02 <lo> <hi> 00` | Mouse/system action; subtype mapping below |
+| `8..11` | `05 02 <subtype> 00` | Hotkey/compound action |
+| `12` | `03 <b0> <b1> 00` | `0x415090` resolves the two parameter bytes |
+| `13` | `07 <b1C> <b20> <b24>` | Extended action |
+
+Type `5` (keyboard) subtype mapping, stored at entry `+1`:
+
+| Subtype | Word | Entry |
+|---|---|---|
+| `1` | `0x0101` | `01 01 01 00` |
+| `2` | `0x0401` | `01 01 04 00` |
+| `3` | `0x0201` | `01 01 02 00` |
+| `4` | `0x0301` | `01 01 03 00` |
+| `5` | `0x0103` | `01 03 01 00` |
+| `6` | `0x03FF` | `01 FF 03 00` |
+| `7` | `0x0108` | `01 08 01 00` |
+| `8` | `0x1001` | `01 01 10 00` |
+
+Type `6` (consumer) subtype mapping, stored at entry `+1`:
+
+| Subtype | Code |
+|---|---|
+| `1` | `0xCD` |
+| `2` | `0xB7` |
+| `3` | `0xB6` |
+| `4` | `0xB5` |
+| `5` | `0xE9` |
+| `6` | `0xEA` |
+| `7` | `0xE2` |
+
+Type `7` (mouse/system) subtype mapping, stored at entry `+1`:
+
+| Subtype | Word | Entry |
+|---|---|---|
+| `1` | `0x0708` | `02 08 07 00` |
+| `2` | `0x0808` | `02 08 08 00` |
+| `3` | `0x0F08` | `02 08 0F 00` |
+| `4` | `0x1A01` | `02 01 1A 00` |
+| `5` | `0x2B04` | `02 04 2B 00` |
+| `6` | `0x0601` | `02 01 06 00` |
+| `7` | `0x1901` | `02 01 19 00` |
+| `8` | `0x1B01` | `02 01 1B 00` |
+| `0xA` | `0x0202` at entry `+0` | `02 02 00 00` |
+| `0xB` | `0x0102` at entry `+0` | `02 01 00 00` |
+
+`0x2B04` is a type-7 subtype-5 value, not a command opcode. The `0x23`
+command's `0x240` table and the `0x20` command's `0x200` table are separate
+color tables; neither shares this key-action encoding.
+
+## 7. Rust implementation plan
+
+Recommended crate: `hidapi`.
+
+```rust
+const VID: u16 = 0x05AC;
+const PID: u16 = 0x024F;
+const FEATURE_LEN: usize = 65;
+const OUTPUT_LEN: usize = 4097;
+const CMD_MARKER: u8 = 0x04;
+```
+
+Device selection:
+
+Measured on hardware (Windows, VID `0x05AC` PID `0x024F`): the channels are
+spread over **separate HID interfaces**, not one interface with both a 65-byte
+feature report and a 4097-byte output report. The transport opens one handle
+per channel, selected by interface number and usage page:
+
+| Channel | Interface | Usage page | Input | Output | Feature |
+|---|---|---|---|---|---|
+| Feature / command | `MI_03` | `0xFF13` | 65 | 65 | 65 |
+| Big output payload | `MI_02` | `0xFF68` | 65 | 4097 | 0 |
+| Input events | `MI_01` (`COL05`) | `0xFFFF` | 4 | – | – |
+
+Device selection:
+
+1. Enumerate HID interfaces and keep the VID/PID match.
+2. Commands and feature data (`send_feature_report` / `get_feature_report`):
+   open usage page `0xFF13`, interface 3.
+3. `write_output` (4097-byte reports): open usage page `0xFF68`, interface 2.
+4. `read_input` (4-byte events): open usage page `0xFFFF`, interface 1.
+
+Each handle is independent; a channel that cannot be opened only disables the
+operations that need it. The `ek375::hid::HidTransport` type implements this.
+
+Transport:
+
+```rust
+fn feature_write(dev: &HidDevice, data: &[u8]) -> Result<()> {
+    for chunk in data.chunks(64) {
+        let mut report = [0u8; 65];
+        report[1..1 + chunk.len()].copy_from_slice(chunk);
+        dev.send_feature_report(&report)?;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+fn command(dev: &HidDevice, opcode: u8, args: &[u8]) -> Result<()> {
+    let mut buf = [0u8; 64];
+    buf[0] = CMD_MARKER;
+    buf[1] = opcode;
+    buf[2..2 + args.len()].copy_from_slice(args);
+    feature_write(dev, &buf)
+}
+
+fn output_write(dev: &HidDevice, payload: &[u8]) -> Result<()> {
+    let mut report = vec![0u8; 4097];
+    report[1..1 + payload.len()].copy_from_slice(payload);
+    dev.write(&report)?;
+    Ok(())
+}
+```
+
+Note: `hidapi` on Windows passes the buffer to `HidD_SetFeature` / `WriteFile`
+unchanged, so byte 0 must be the report ID (`0x00`).
+
+## 8. Open questions
+
+1. Exact `0x11`/`0x27` key-table trailer and entry count.
+2. Complete action-type code table (keyboard, mouse, consumer, macro, hotkey).
+3. `0x13` effect parameter layout per effect id.
+4. `0x17` system-settings flag semantics.
+5. `0x19`/`0x15` LCD glyph/bitmap packing.
+6. `0x4572B0` IOCTL `0x000B0192` response status and retry semantics.
+7. Device-variant flag `[device+0x83E]`: values select 3/8/9 and `0x200`/
+   `0xC0`/`0x240` payload sizes.
+8. Input report `b2`/`b3` event encoding.
+
+## 9. Address map
+
+| Address | Function |
+|---|---|
+| `0x416400` | Build/send base key map (`0x11`) |
+| `0x416F30` | Build/send FN key map (`0x27`) |
+| `0x4237A0` | LED animation upload (`0x72`) |
+| `0x427C40` | Per-key RGB upload (`0x20`) |
+| `0x42D290` | Lighting effect config (`0x13`) |
+| `0x42D440` | Custom-light table (`0x23`) |
+| `0x42D7C0` | Custom effect selector (`0x13` variant) |
+| `0x42D960` | Read per-key colors (`0xF5`) |
+| `0x42F9A0` | LCD update (`0x19`/`0x15`) |
+| `0x4357C0` | Per-key RGB upload (`0x20`) |
+| `0x436B20` | System settings (`0x17`) |
+| `0x437B20` | Time sync (`0x28`) |
+| `0x433520` | Higher-level device controller caller |
+| `0x436EC0` | Central device method: opens device and calls `0x4237A0`, `0x42D960`, `0x457570` |
+| `0x450B50` | Alternate open path (possibly firmware/port enumeration) |
+| `0x457570` | High-level open |
+| `0x4581A0` | HID enumeration |
+| `0x458620` | Low-level open |
+| `0x456E40` | Feature write with optional verify |
+| `0x4570D0` | Bulk feature write |
+| `0x4571F0` | Output report write |
+| `0x4572B0` | Feature read via IOCTL `0x000B0192` |
+| `0x4587C0` | WriteFile wrapper |
+| `0x4588B0` | ReadFile input report |
+| `0x4589F0` | SetFeature wrapper |
+| `0x458A20` | DeviceIoControl wrapper |
+| `0x449460` | 4-byte input read worker |
+| `0x448C10` | Input read thread |
