@@ -129,9 +129,10 @@ Kết quả hiện tại (toàn màn, sai số 8):
 
 | 00 | 02 | 03 | 04 | 05 | 06 | 07 | 08 | 09 |
 |---|---|---|---|---|---|---|---|---|
-| 99,68 | 98,67 | 98,01 | 98,69 | 98,77 | 99,64 | 99,20 | 99,03 | 98,42 |
+| 99,67 | 99,20 | 99,03 | 98,99 | 99,21 | 99,64 | 99,29 | 99,03 | 99,04 |
 
-Đang có một vòng sửa để đưa 02, 03, 04, 05, 09 lên ≥ 99%.
+Màn 04 còn thiếu 0,006 điểm. Phần lệch còn lại chủ yếu là các nhãn hiện đầy đủ (bản gốc bị cắt)
+và chữ ghi trên phím. Khi che các nhãn hiện đầy đủ, mọi màn đều đạt ≥ 99,07%.
 
 Có hai chỗ cố ý khác app gốc:
 - Chữ hiện đầy đủ, không bị cắt như bản gốc ("Không ch…", "Độ trễ m…").
