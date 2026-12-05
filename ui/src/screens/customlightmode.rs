@@ -96,6 +96,7 @@ pub(crate) fn canvas(ui: &mut Ui, s: &Shared, st: &mut Common, view: &KeyboardVi
             st.sync_checks();
         }
     }
+    marquee(ui, st, view);
     if st.colors.iter().any(|c| c.is_some()) {
         let cols: Vec<[u8; 3]> = st.colors.iter().map(|c| c.unwrap_or([0, 0, 0])).collect();
         key_colors::paint_colors(ui, s, &cols);
@@ -106,6 +107,40 @@ pub(crate) fn canvas(ui: &mut Ui, s: &Shared, st: &mut Common, view: &KeyboardVi
         let r = view.rect_to_screen(key_colors::key_rect(k)).expand(1.0);
         ui.painter().rect_stroke(r, 3.0, Stroke::new(2.0_f32, Color32::WHITE));
     }
+}
+
+/// Drag a box over the keyboard to select every key it touches (added to the selection; with
+/// Ctrl held the touched keys are deselected instead).
+fn marquee(ui: &mut Ui, st: &mut Common, view: &KeyboardView) {
+    let resp = &view.response;
+    let mid = Id::new("kbd_marquee");
+    if resp.drag_started() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            ui.data_mut(|d| d.insert_temp(mid, (p, p)));
+        }
+    }
+    let Some((a, mut b)) = ui.data(|d| d.get_temp::<(egui::Pos2, egui::Pos2)>(mid)) else { return };
+    if let Some(p) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
+        b = p;
+    }
+    let area = Rect::from_two_pos(a, b);
+    let hits: Vec<usize> = (0..KEY_COUNT).filter(|&k| view.rect_to_screen(key_colors::key_rect(k)).intersects(area)).collect();
+    if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+        let off = ui.input(|i| i.modifiers.command);
+        for k in hits {
+            st.sel[k] = !off;
+        }
+        st.sync_checks();
+        ui.data_mut(|d| d.remove::<(egui::Pos2, egui::Pos2)>(mid));
+        return;
+    }
+    ui.data_mut(|d| d.insert_temp(mid, (a, b)));
+    let p = ui.painter();
+    for &k in &hits {
+        p.rect_stroke(view.rect_to_screen(key_colors::key_rect(k)).expand(1.0), 3.0, Stroke::new(1.0_f32, Color32::from_white_alpha(160)));
+    }
+    p.rect_filled(area, 0.0, Color32::from_rgba_unmultiplied(227, 90, 0, 40));
+    p.rect_stroke(area, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0xE3, 0x5A, 0x00)));
 }
 
 fn profile_list(ui: &mut Ui, s: &Shared, id: Id, st: &mut Common) {
@@ -239,7 +274,7 @@ pub(crate) fn editor(ui: &mut Ui, s: &mut Shared, id: Id, st: &mut Common, butto
     st.rgb = cp.wheel.rgb;
     st.marker = (cp.wheel.marker.x, cp.wheel.marker.y);
     st.show = cp.show_values;
-    if (st.rgb, st.marker) != (rgb0, marker0) {
+    if cp.picked || (st.rgb, st.marker) != (rgb0, marker0) {
         for k in (0..KEY_COUNT).filter(|&k| st.sel[k]) {
             st.colors[k] = Some(st.rgb);
         }
@@ -284,4 +319,57 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     canvas(ui, s, &mut st, &view);
     editor(ui, s, id, &mut st, 661.0);
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, PointerButton, Pos2, RawInput};
+
+    fn frame(ctx: &egui::Context, shared: &mut Shared, events: Vec<Event>) {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0))), events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| show(ui, shared));
+        });
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
+    }
+
+    fn state(ctx: &egui::Context) -> Common {
+        ctx.data_mut(|d| d.get_temp::<Common>(Id::new("screen_customlightmode"))).unwrap()
+    }
+
+    #[test]
+    fn drag_box_selects_keys_and_same_colour_swatch_paints_them() {
+        let ctx = egui::Context::default();
+        let mut shared = Shared::new(&ctx, false);
+        frame(&ctx, &mut shared, vec![]);
+        // Box over Esc and F1..F4 (image row y 25..55, keyboard at 345,120).
+        let (a, b) = (pos2(410.0, 140.0), pos2(600.0, 165.0));
+        frame(&ctx, &mut shared, vec![Event::PointerMoved(a)]);
+        frame(&ctx, &mut shared, vec![button(a, true)]);
+        for i in 1..=6 {
+            let p = a + (b - a) * (i as f32 / 6.0);
+            frame(&ctx, &mut shared, vec![Event::PointerMoved(p)]);
+        }
+        frame(&ctx, &mut shared, vec![button(b, false)]);
+        frame(&ctx, &mut shared, vec![]);
+        let st = state(&ctx);
+        let sel: Vec<usize> = (0..KEY_COUNT).filter(|&k| st.sel[k]).collect();
+        assert_eq!(sel, vec![0, 1, 2, 3, 4], "Esc + F1..F4 selected by the box");
+        assert!(st.colors.iter().all(|c| c.is_none()));
+        // Red swatch = the current colour (red): it must still paint the selection.
+        let red = pos2(595.0, 535.0);
+        frame(&ctx, &mut shared, vec![Event::PointerMoved(red)]);
+        frame(&ctx, &mut shared, vec![button(red, true)]);
+        frame(&ctx, &mut shared, vec![button(red, false)]);
+        frame(&ctx, &mut shared, vec![]);
+        let st = state(&ctx);
+        for k in 0..5 {
+            assert_eq!(st.colors[k], Some([255, 0, 0]), "key {k} painted");
+        }
+        assert!(st.colors[5..].iter().all(|c| c.is_none()));
+    }
 }

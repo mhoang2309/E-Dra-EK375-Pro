@@ -44,6 +44,9 @@ pub fn show(ui: &mut Ui, s: &Shared, id: Id, pos: Pos2, panel_alpha: u8, st: &mu
                     st.rgb = [px[0], px[1], px[2]];
                     st.marker = pos2(p.x.floor() + 0.5, p.y.floor() + 0.5);
                     changed = true;
+                } else if p.distance(rect.center()) <= DISC_R {
+                    // The centre disc re-applies the current colour.
+                    changed = true;
                 }
             }
         }

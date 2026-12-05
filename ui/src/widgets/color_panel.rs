@@ -15,11 +15,14 @@ pub struct ColorPanel {
     pub wheel: WheelState,
     /// Whether the R/G/B fields show the colour (blank until the user picks one on some screens).
     pub show_values: bool,
+    /// Set by [`show`] when the user picked a colour this frame (wheel, swatch or a typed value),
+    /// even if it equals the current one: a click on the current colour still paints.
+    pub picked: bool,
 }
 
 impl ColorPanel {
     pub fn new(rgb: [u8; 3], marker: Pos2, show_values: bool) -> Self {
-        Self { wheel: WheelState { rgb, marker }, show_values }
+        Self { wheel: WheelState { rgb, marker }, show_values, picked: false }
     }
 }
 
@@ -28,6 +31,7 @@ pub fn show(ui: &mut Ui, s: &Shared, st: &mut ColorPanel, dy: f32) {
     let id = Id::new("color_panel");
     if color_wheel::show(ui, s, id.with("wheel"), pos2(310.0, 440.0 + dy), 51, &mut st.wheel) {
         st.show_values = true;
+        st.picked = true;
     }
     // R / G / B fields (click to type 0..255; Enter / Escape / click elsewhere ends editing).
     let edit_id = id.with("edit");
@@ -74,6 +78,7 @@ pub fn show(ui: &mut Ui, s: &Shared, st: &mut ColorPanel, dy: f32) {
             if st.wheel.rgb[i] != v || !st.show_values {
                 st.wheel.rgb[i] = v;
                 st.show_values = true;
+                st.picked = true;
             }
             buf = v.to_string();
         }
@@ -92,6 +97,7 @@ pub fn show(ui: &mut Ui, s: &Shared, st: &mut ColorPanel, dy: f32) {
     if let Some(c) = swatches::show(ui, s, id.with("sw"), pos2(580.0, 520.0 + dy)) {
         st.wheel.rgb = c;
         st.show_values = true;
+        st.picked = true;
     }
 }
 
