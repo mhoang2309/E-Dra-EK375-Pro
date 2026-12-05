@@ -472,8 +472,27 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
             }
         }
     }
-    p.line_segment([pos2(305.0, 662.5), pos2(925.0, 662.5)], Stroke::new(1.0_f32, Color32::from_gray(36)));
-    p.rect_filled(Rect::from_min_size(pos2(305.0, 660.0), vec2(100.0, 5.0)), 2.5, Color32::from_rgb(221, 198, 19));
+    // Scrollbar: a 100 px thumb on a 305..925 track; drag it or click the track to jump.
+    const TRACK_X0: f32 = 305.0;
+    const TRACK_X1: f32 = 925.0;
+    const THUMB_W: f32 = 100.0;
+    let maxb = nframes.saturating_sub(ITEM_X.len());
+    let travel = TRACK_X1 - TRACK_X0 - THUMB_W;
+    if !s.frozen && maxb > 0 {
+        let track = Rect::from_min_max(pos2(TRACK_X0, 652.0), pos2(TRACK_X1, 673.0));
+        let r = ui.interact(track, id.with("strip_scroll"), Sense::click_and_drag());
+        if let Some(pt) = r.interact_pointer_pos().filter(|_| r.is_pointer_button_down_on() || r.clicked()) {
+            // Centre the thumb under the pointer.
+            let f = ((pt.x - TRACK_X0 - THUMB_W / 2.0) / travel).clamp(0.0, 1.0);
+            st.base = (f * maxb as f32).round() as usize;
+        }
+    }
+    st.base = st.base.min(maxb);
+    #[cfg(test)]
+    SCROLL_PROBE.with(|p| p.set((st.base, maxb)));
+    let thumb_x = if s.frozen || maxb == 0 { TRACK_X0 } else { TRACK_X0 + travel * st.base as f32 / maxb as f32 };
+    p.line_segment([pos2(TRACK_X0, 662.5), pos2(TRACK_X1, 662.5)], Stroke::new(1.0_f32, Color32::from_gray(36)));
+    p.rect_filled(Rect::from_min_size(pos2(thumb_x, 660.0), vec2(THUMB_W, 5.0)), 2.5, Color32::from_rgb(221, 198, 19));
 
     // ---- Text bar -----------------------------------------------------------------------
     text(&p, pos2(313.0, 697.0), Align2::LEFT_CENTER, &kb(810), theme::semibold(16.0), white, Backdrop::Panel(BAR_ALPHA));
@@ -722,3 +741,40 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 }
 
 
+
+#[cfg(test)]
+thread_local! {
+    /// (filmstrip base, last possible base) of the latest frame, for the tests.
+    static SCROLL_PROBE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, PointerButton, Pos2, RawInput};
+
+    fn frame(ctx: &egui::Context, shared: &mut Shared, events: Vec<Event>) {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0))), events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| show(ui, shared));
+        });
+    }
+
+    #[test]
+    fn scrollbar_drag_moves_the_filmstrip() {
+        let ctx = egui::Context::default();
+        let mut shared = Shared::new(&ctx, false);
+        frame(&ctx, &mut shared, vec![]);
+        let at = pos2(920.0, 662.0);
+        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&ctx, &mut shared, vec![Event::PointerMoved(at)]);
+        frame(&ctx, &mut shared, vec![press(true)]);
+        frame(&ctx, &mut shared, vec![press(false)]);
+        frame(&ctx, &mut shared, vec![]);
+        SCROLL_PROBE.with(|p| {
+            let (b, maxb) = p.get();
+            assert!(maxb > 0, "test GIF has more frames than the strip shows");
+            assert_eq!(b, maxb, "dragging to the track end shows the last frames");
+        });
+    }
+}
