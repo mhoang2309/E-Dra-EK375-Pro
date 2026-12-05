@@ -803,6 +803,13 @@ Host-computed frames sent with `0x20` (same builder path as 5.6, `crate::perkey`
 * Not recovered: absolute FFT scale (`0x462320` normalisation; `FFT_NORM = 1/256` is a calibration), packed output order
   (assumed re, im per bin), the silence-fade flags `0x40438/0x40439/0x418C7` (all default 0 = not used), smoothing modes
   other than the default, window types 2/3.
+* **Added by the rebuild (not in the original):** modes 21 custom colour, 22 custom gradient (user's low/mid/high
+  colours, smooth vertical), 23 colour by loudness (whole bar green -> yellow -> red by its level), 24 peak hold
+  (spectrum-cycle bars, white cap on the highest key row reached, held 30 frames then falling 0.015 per frame),
+  25 bass pulse (whole keyboard blends from the background to a slowly turning hue by the mean of the lowest
+  48 columns); a speed slider (phase step = speed/100, 50 % = the original's fixed 500); both lists offer every
+  mode (original entries first) and the choices are saved in `%APPDATA%\ek375\music.json`. Still host-computed
+  `0x20` frames: nothing new is sent to the keyboard.
 * Rate: the original calls the frame at its 15 ms tick; the rebuild computes at 15 ms and queues `Action::Live`
   requests at most every 150 ms (`live.rs` coalesces/throttles; faster rate not verified for the real device).
 

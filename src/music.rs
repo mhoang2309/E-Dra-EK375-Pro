@@ -152,6 +152,70 @@ fn gradient(pal: &[u32], b: i32) -> Image {
     img
 }
 
+// ---------------------------------------------------------------------------------------------
+// Modes added by this rebuild (not in the original exe): 21..=25
+// ---------------------------------------------------------------------------------------------
+
+/// Number of modes of the original exe (`0..=20`).
+pub const ORIGINAL_MODES: u32 = 21;
+/// One colour chosen by the user ([`Settings::back_color`] as background, [`Settings::fore_colors`]`[2]`
+/// as visualisation).
+pub const MODE_CUSTOM_COLOR: u32 = 21;
+/// Vertical gradient through the user's three colours, low (bottom) to high (top).
+pub const MODE_CUSTOM_GRADIENT: u32 = 22;
+/// Visualisation only: a whole bar takes one colour picked by its level (green, yellow, red).
+pub const MODE_LOUDNESS: u32 = 23;
+/// Visualisation only: spectrum-cycle bars with a white cap on each bar's peak that stays for
+/// a moment and then falls.
+pub const MODE_PEAK_HOLD: u32 = 24;
+/// Visualisation only: the whole keyboard pulses with the bass level in a slowly changing hue.
+pub const MODE_BASS_PULSE: u32 = 25;
+/// Every mode, original and added.
+pub const MODE_COUNT: u32 = 26;
+
+/// Peak caps: frames a peak stays before it falls, and its fall per frame.
+pub const PEAK_HOLD_FRAMES: u32 = 30;
+pub const PEAK_FALL: f32 = 0.015;
+/// Columns averaged for the bass level (the lowest 12 bins, about 0..2.2 kHz).
+const BASS_COLUMNS: usize = 48;
+
+fn lerp(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
+}
+
+/// Colour at height `t` (0 = bottom, 1 = top) of a smooth gradient through `stops`.
+fn gradient_at(stops: &[Rgb; 3], t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0) * 2.0;
+    if t <= 1.0 { lerp(stops[0], stops[1], t) } else { lerp(stops[1], stops[2], t - 1.0) }
+}
+
+/// Green -> yellow -> red: the colour of a bar at `level` in [`MODE_LOUDNESS`].
+pub const LOUDNESS_STOPS: [Rgb; 3] = [[0, 255, 0], [255, 255, 0], [255, 0, 0]];
+
+/// Image of any mode, original or added. `colors` are the user's colours: `[low, mid, high]`
+/// for [`MODE_CUSTOM_GRADIENT`]; [`MODE_CUSTOM_COLOR`] uses `colors[2]`. The level-driven
+/// modes (23..=25) have no fixed image and are built by [`Engine::tick`]; here they give the
+/// spectrum-cycle image so they still look sensible as a background.
+pub fn image(mode: u32, percent: i32, phase: f32, colors: &[Rgb; 3]) -> Option<Image> {
+    let b = bright(percent);
+    match mode {
+        0..=20 => mode_image(mode, percent, phase),
+        MODE_CUSTOM_COLOR => Some(vec![scaled(colors[2], b); IMG_W * IMG_H]),
+        MODE_CUSTOM_GRADIENT => {
+            let mut img = vec![[0u8; 3]; IMG_W * IMG_H];
+            for row in 0..IMG_H {
+                let c = scaled(gradient_at(colors, (IMG_H - 1 - row) as f32 / (IMG_H - 1) as f32), b);
+                img[row * IMG_W..(row + 1) * IMG_W].fill(c);
+            }
+            Some(img)
+        }
+        MODE_LOUDNESS | MODE_PEAK_HOLD | MODE_BASS_PULSE => mode_image(18, percent, phase),
+        _ => None,
+    }
+}
+
 /// Build the 256x64 image of `mode` (0..=20) at `percent` brightness and animation `phase`
 /// (degrees). `None` for an unknown mode.
 pub fn mode_image(mode: u32, percent: i32, phase: f32) -> Option<Image> {
@@ -335,6 +399,30 @@ pub struct Settings {
     pub back_brightness: i32,
     /// Amplitude slider value; gain = value * 10 (`0xD20 = pos * 10`).
     pub amplitude: i32,
+    /// Animation speed (phase step = speed / 100 degrees per 15 ms frame); the original is fixed
+    /// at [`DEFAULT_SPEED`].
+    pub speed: f32,
+    /// User colours of the visualisation, `[low, mid, high]` ([`MODE_CUSTOM_GRADIENT`];
+    /// [`MODE_CUSTOM_COLOR`] uses the last one).
+    pub fore_colors: [Rgb; 3],
+    /// User colour of the background ([`MODE_CUSTOM_COLOR`]; [`MODE_CUSTOM_GRADIENT`] as background
+    /// fades from black to it).
+    pub back_color: Rgb,
+}
+
+impl Default for Settings {
+    /// The original screen's defaults: spectrum cycle over no background, amplitude 30, 100 %.
+    fn default() -> Self {
+        Self {
+            fore_mode: 18,
+            back_mode: 0,
+            back_brightness: 100,
+            amplitude: 30,
+            speed: DEFAULT_SPEED,
+            fore_colors: [[0, 0, 255], [0, 255, 255], [255, 255, 255]],
+            back_color: [0, 64, 255],
+        }
+    }
 }
 
 /// String id of the visualisation / background items -> mode (`mode = id - 670`, the colour
@@ -384,27 +472,93 @@ pub fn advance_phase(phase: f32, speed: f32) -> f32 {
     if p >= 360.0 { 0.0 } else { p }
 }
 
+/// Image rows the keys are sampled from (key rows 0..6).
+fn sample_rows() -> impl Iterator<Item = usize> {
+    (0..GRID.len()).map(sample_row)
+}
+
+/// Height threshold of image `row` in [`compose`].
+fn threshold(row: usize) -> f32 {
+    (IMG_H - row) as f32 * 0.015625
+}
+
 /// Everything per tick: analysis -> frame -> key colours. Returns the frame and key colours.
 pub struct Engine {
     pub analyzer: Analyzer,
     pub phase: f32,
+    /// [`MODE_PEAK_HOLD`]: peak level per column and frames it has been held.
+    peaks: [f32; IMG_W],
+    held: [u32; IMG_W],
 }
 
 impl Default for Engine {
     fn default() -> Self {
-        Self { analyzer: Analyzer::new(), phase: 0.0 }
+        Self { analyzer: Analyzer::new(), phase: 0.0, peaks: [0.0; IMG_W], held: [0; IMG_W] }
     }
 }
 
 impl Engine {
     pub fn tick(&mut self, stereo: &[f32], st: &Settings) -> (Image, KeyColors) {
         self.analyzer.tick(stereo, st.amplitude * 10);
-        self.phase = advance_phase(self.phase, DEFAULT_SPEED);
-        let fore = mode_image(st.fore_mode, 100, self.phase).unwrap_or_else(|| vec![[0; 3]; IMG_W * IMG_H]);
-        let back = mode_image(st.back_mode, st.back_brightness, self.phase).unwrap_or_else(|| vec![[0; 3]; IMG_W * IMG_H]);
-        let frame = compose(&self.analyzer.spec, &fore, &back);
+        let frame = self.render(st);
         let keys = key_colors(&frame);
         (frame, keys)
+    }
+
+    /// Frame of the current spectrum (no analysis): advances the animation by one step.
+    pub fn render(&mut self, st: &Settings) -> Image {
+        self.phase = advance_phase(self.phase, st.speed);
+        let blank = || vec![[0u8; 3]; IMG_W * IMG_H];
+        let back_colors = [[0, 0, 0], lerp([0, 0, 0], st.back_color, 0.5), st.back_color];
+        let back = if st.back_mode == MODE_CUSTOM_GRADIENT {
+            image(st.back_mode, st.back_brightness, self.phase, &back_colors)
+        } else {
+            image(st.back_mode, st.back_brightness, self.phase, &[st.back_color; 3])
+        }
+        .unwrap_or_else(blank);
+        let spec = self.analyzer.spec;
+        match st.fore_mode {
+            MODE_LOUDNESS => {
+                let mut fore = blank();
+                for col in 0..IMG_W {
+                    let c = gradient_at(&LOUDNESS_STOPS, spec[col]);
+                    for row in 0..IMG_H {
+                        fore[row * IMG_W + col] = c;
+                    }
+                }
+                compose(&spec, &fore, &back)
+            }
+            MODE_PEAK_HOLD => {
+                let fore = mode_image(18, 100, self.phase).unwrap_or_else(blank);
+                let mut frame = compose(&spec, &fore, &back);
+                for col in 0..IMG_W {
+                    if spec[col] >= self.peaks[col] {
+                        self.peaks[col] = spec[col];
+                        self.held[col] = 0;
+                    } else if self.held[col] < PEAK_HOLD_FRAMES {
+                        self.held[col] += 1;
+                    } else {
+                        self.peaks[col] = (self.peaks[col] - PEAK_FALL).max(0.0);
+                    }
+                    // The cap: the highest key row the peak reaches, as a band around its sample row.
+                    if let Some(r) = sample_rows().find(|&r| self.peaks[col] > threshold(r)) {
+                        for row in r.saturating_sub(5)..(r + 5).min(IMG_H) {
+                            frame[row * IMG_W + col] = [255, 255, 255];
+                        }
+                    }
+                }
+                frame
+            }
+            MODE_BASS_PULSE => {
+                let level = (spec[..BASS_COLUMNS].iter().sum::<f32>() / BASS_COLUMNS as f32 * 1.6).min(1.0);
+                let c = hsv((self.phase * 0.25) as i32, 255);
+                back.iter().map(|&px| lerp(px, c, level)).collect()
+            }
+            _ => {
+                let fore = image(st.fore_mode, 100, self.phase, &st.fore_colors).unwrap_or_else(blank);
+                compose(&spec, &fore, &back)
+            }
+        }
     }
 }
 
@@ -460,7 +614,7 @@ mod tests {
     #[test]
     fn silence_decays_to_background() {
         let mut e = Engine::default();
-        let st = Settings { fore_mode: 15, back_mode: 3, back_brightness: 100, amplitude: 30 };
+        let st = Settings { fore_mode: 15, back_mode: 3, ..Settings::default() };
         let (_, keys) = e.tick(&[], &st);
         // every grid key shows the background (orange, 254/63/0)
         assert!(keys.iter().flatten().all(|c| *c == [254, 63, 0]));
@@ -493,6 +647,99 @@ mod tests {
     fn phase_wraps_like_the_exe() {
         assert_eq!(advance_phase(0.0, 500.0), 5.0);
         assert_eq!(advance_phase(358.0, 500.0), 0.0);
+    }
+
+    /// Engine with a fixed spectrum (no audio).
+    fn render_with(spec: f32, st: &Settings) -> (Engine, Image) {
+        let mut e = Engine::default();
+        e.analyzer.spec = [spec; IMG_W];
+        let f = e.render(st);
+        (e, f)
+    }
+
+    #[test]
+    fn every_mode_has_an_image() {
+        let c = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+        for m in 0..MODE_COUNT {
+            assert!(image(m, 100, 0.0, &c).is_some(), "mode {m}");
+        }
+        assert!(image(MODE_COUNT, 100, 0.0, &c).is_none());
+    }
+
+    #[test]
+    fn custom_colour_background_fills_every_key() {
+        let st = Settings { back_mode: MODE_CUSTOM_COLOR, back_color: [255, 128, 0], ..Settings::default() };
+        let (_, f) = render_with(0.0, &st);
+        assert!(key_colors(&f).iter().flatten().all(|c| *c == [254, 127, 0]));
+        // Half brightness halves it.
+        let st = Settings { back_brightness: 50, ..st };
+        let (_, f) = render_with(0.0, &st);
+        assert_eq!(f[0], [126, 63, 0]);
+    }
+
+    #[test]
+    fn custom_gradient_runs_low_to_high() {
+        let st = Settings { fore_mode: MODE_CUSTOM_GRADIENT, fore_colors: [[255, 0, 0], [0, 255, 0], [0, 0, 255]], ..Settings::default() };
+        let (_, f) = render_with(1.0, &st);
+        assert_eq!(f[63 * IMG_W], [254, 0, 0], "bottom = low colour");
+        let top = f[IMG_W]; // row 0 never lights (threshold 1.0)
+        assert!(top[2] > 230 && top[0] < 20 && top[1] < 20, "top = high colour, got {top:?}");
+        let mid = f[32 * IMG_W];
+        assert!(mid[1] > 200 && mid[0] < 30 && mid[2] < 30, "middle = mid colour, got {mid:?}");
+    }
+
+    #[test]
+    fn loudness_colours_whole_bars_by_level() {
+        let st = Settings { fore_mode: MODE_LOUDNESS, ..Settings::default() };
+        let (_, quiet) = render_with(0.2, &st);
+        let (_, loud) = render_with(1.0, &st);
+        // A quiet bar is green from bottom to top of what it lights; a full one is red.
+        assert_eq!(quiet[63 * IMG_W], [102, 255, 0]);
+        assert_eq!(loud[63 * IMG_W], [255, 0, 0]);
+        assert_eq!(loud[IMG_W], [255, 0, 0]);
+    }
+
+    #[test]
+    fn peak_cap_stays_then_falls() {
+        let st = Settings { fore_mode: MODE_PEAK_HOLD, ..Settings::default() };
+        let (mut e, f) = render_with(0.95, &st);
+        assert_eq!(f[sample_row(0) * IMG_W], [255, 255, 255], "cap on the top key row");
+        // The music stops: the cap is still on top during the hold time...
+        e.analyzer.spec = [0.0; IMG_W];
+        let f = e.render(&st);
+        assert_eq!(f[sample_row(0) * IMG_W], [255, 255, 255]);
+        // ...then falls row by row and is gone after a while.
+        for _ in 0..PEAK_HOLD_FRAMES + 20 {
+            e.render(&st);
+        }
+        let f = e.render(&st);
+        assert_ne!(f[sample_row(0) * IMG_W], [255, 255, 255]);
+        for _ in 0..80 {
+            e.render(&st);
+        }
+        let f = e.render(&st);
+        assert!(sample_rows().all(|r| f[r * IMG_W] == [0, 0, 0]), "cap gone");
+    }
+
+    #[test]
+    fn bass_pulse_lights_the_whole_keyboard_with_the_bass() {
+        let st = Settings { fore_mode: MODE_BASS_PULSE, ..Settings::default() };
+        let (_, silent) = render_with(0.0, &st);
+        assert!(key_colors(&silent).iter().all(|c| c.is_none()));
+        let (_, loud) = render_with(1.0, &st);
+        let keys = key_colors(&loud);
+        assert!(keys.iter().flatten().count() > 80);
+        let first = keys.iter().flatten().next().copied().unwrap();
+        assert!(keys.iter().flatten().all(|c| *c == first), "one colour everywhere");
+    }
+
+    #[test]
+    fn speed_sets_the_phase_step() {
+        let mut e = Engine::default();
+        e.render(&Settings { speed: 1000.0, ..Settings::default() });
+        assert_eq!(e.phase, 10.0);
+        e.render(&Settings { speed: 0.0, ..Settings::default() });
+        assert_eq!(e.phase, 10.0);
     }
 
     #[test]
