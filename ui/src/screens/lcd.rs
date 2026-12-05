@@ -570,8 +570,10 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     // ---- Canvas -------------------------------------------------------------------------
     let shown_idx = if st.preview { st.canvas.cur } else { st.selected }.min(nframes - 1);
     let shown = &tex.frames[shown_idx];
-    let ir = Rect::from_center_size(CANVAS.center(), vec2(160.0, 96.0));
-    let ir = Rect::from_min_size(pos2(ir.min.x.round(), 258.0), ir.size());
+    // The frame fills the canvas (aspect kept, nearest-neighbour) for viewing and editing.
+    let k = (CANVAS.width() / 160.0).min(CANVAS.height() / 96.0);
+    let ir = Rect::from_center_size(CANVAS.center(), vec2(160.0 * k, 96.0 * k));
+    let ir = Rect::from_min_size(pos2(ir.min.x.round(), ir.min.y.round()), ir.size());
     img(&p, shown, ir, None, white);
     // Brush / eraser strokes on the edited frame ("Sửa đổi" tab).
     if !s.frozen && !st.preview && st.tool != 0 {
@@ -581,7 +583,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         }
         let down = cr.is_pointer_button_down_on() || cr.clicked();
         if let Some(pt) = cr.interact_pointer_pos().filter(|_| down) {
-            let q = pos2(pt.x - ir.min.x, pt.y - ir.min.y);
+            let q = pos2((pt.x - ir.min.x) / k, (pt.y - ir.min.y) / k);
             let c = if st.tool == 2 { [0, 0, 0] } else { current_rgb(&st) };
             let mut d = doc.lock().unwrap();
             if st.last_pt.is_none() {
@@ -614,12 +616,12 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         let mut x = ir.min.x;
         while x <= ir.max.x {
             p.line_segment([pos2(x, ir.min.y), pos2(x, ir.max.y)], gs);
-            x += 8.0;
+            x += 8.0 * k;
         }
         let mut y = ir.min.y;
         while y <= ir.max.y {
             p.line_segment([pos2(ir.min.x, y), pos2(ir.max.x, y)], gs);
-            y += 8.0;
+            y += 8.0 * k;
         }
     }
 
@@ -1180,9 +1182,9 @@ mod tests {
         frame(&ctx, &mut shared, vec![]);
         let before = doc().lock().unwrap().rgba[0].clone();
         let count = doc().lock().unwrap().rgba.len();
-        // Brush on, then a click in the middle of the 160 x 96 frame (canvas at 533,258).
+        // Brush on, then a click in the middle of the 160 x 96 frame (the canvas centre, frame scaled to fill it).
         click(&ctx, &mut shared, pos2(806.0, 697.5));
-        click(&ctx, &mut shared, pos2(533.0 + 80.0, 258.0 + 48.0));
+        click(&ctx, &mut shared, pos2(613.0, 306.0));
         let px = |d: &Doc| d.rgba[0][(48 * 160 + 80) * 4..(48 * 160 + 80) * 4 + 3].to_vec();
         assert_eq!(px(&doc().lock().unwrap()), vec![255, 255, 255], "white is the default colour");
         // Undo.
