@@ -674,7 +674,7 @@ fn dialog(ctx: &egui::Context, id: &str, body: impl FnOnce(&mut Ui), labels: &[S
         .resizable(false)
         .collapsible(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(egui::Frame::window(&ctx.style()).fill(Color32::from_rgb(0x2B, 0x2B, 0x2B)).stroke(Stroke::new(1.0, Color32::from_gray(0x76))).inner_margin(16.0_f32))
+        .frame(egui::Frame::window(&ctx.style()).fill(Color32::from_rgb(0x2B, 0x2B, 0x2B)).stroke(Stroke::new(1.0_f32, Color32::from_gray(0x76))).inner_margin(16.0_f32))
         .show(ctx, |ui| {
             ui.set_min_width(300.0);
             body(ui);

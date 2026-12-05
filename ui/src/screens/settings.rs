@@ -4,7 +4,7 @@
 use crate::widgets::skin::Backdrop;
 use crate::gditext;
 use super::Shared;
-use crate::assets::{paint_tex, KEYBOARD_POS};
+use crate::assets::KEYBOARD_POS;
 use crate::strings::kb;
 use crate::theme::{self, PANEL_ALPHA};
 use crate::widgets::keyboard;

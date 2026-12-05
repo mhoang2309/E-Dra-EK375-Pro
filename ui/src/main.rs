@@ -11,7 +11,8 @@
 //!   ek375-ui --lang 1033                       start in another language (LCID)
 //!   ek375-ui --screenshot <screen> <out.png>   render one screen headlessly to a
 //!                                              1200x720 PNG and exit (see ui/tools/diff.py)
-//! `<screen>` is `splash`, `splash-offline` (start screen without a keyboard) or one of 02_customkey, 03_macro, 04_light, 05_lcd,
+//! `<screen>` is `splash`, `splash-offline` (start screen without a keyboard), `music-colors`
+//! (colour editor of screen 08) or one of 02_customkey, 03_macro, 04_light, 05_lcd,
 //! 06_customlightmode, 07_customlight, 08_music, 09_settings (a bare name or
 //! number prefix such as `customkey` / `02` also works).
 // Release builds are a GUI app: no console window opens when it is started from
@@ -197,6 +198,10 @@ impl eframe::App for App {
 
 fn parse_view(name: &str) -> Option<View> {
     let n = name.to_ascii_lowercase();
+    if n == "music-colors" {
+        screens::music::COLOR_DEMO.store(true, std::sync::atomic::Ordering::Relaxed);
+        return Some(View::Screen(Screen::Music));
+    }
     if n == "splash-offline" {
         return Some(View::SplashOffline);
     }

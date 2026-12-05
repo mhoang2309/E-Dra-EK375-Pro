@@ -1,19 +1,21 @@
 # EK375 — công cụ mã nguồn mở cho bàn phím E-Dra EK375 Pro
 
-Dự án viết lại bằng Rust phần mềm điều khiển (driver) của bàn phím **E-Dra EK375 Pro**.
+Phần mềm quản lý bàn phím **E-Dra EK375 Pro** viết bằng Rust: một thư viện giao thức, một công cụ
+dòng lệnh và một ứng dụng desktop có giao diện tiếng Việt (và tiếng Anh) quen thuộc với người dùng
+app chính hãng. Ứng dụng chỉnh đèn, màu từng phím, đèn theo nhạc, ảnh động màn TFT, gán phím,
+macro và đồng bộ giờ.
 
 | Thành phần | Thư mục | Trạng thái |
 |---|---|---|
-| Thư viện giao thức `ek375` | `src/` | Mã hoá lệnh, keymap, đèn, đồng bộ giờ; đã có test |
-| Kết nối HID thật | `src/hid.rs` | Mở 3 interface riêng; đã chạy được với bàn phím thật |
-| CLI `ek375-cli` | `src/bin/ek375-cli.rs` | Chỉ có lệnh đọc: `list`, `read-colors` |
-| Giao diện `ek375-ui` | `ui/` | 9 màn hình khớp 98–99,7% với app gốc; **chưa gửi lệnh nào tới bàn phím** |
-| Tài liệu | `docs/SPEC.md`, `docs/UI.md`, `docs/ref-screens/` | Đặc tả giao thức, giao diện, ảnh chuẩn của app gốc |
+| Thư viện giao thức `ek375` | `src/` | Mã hoá lệnh, keymap, đèn, macro, màn TFT, đèn theo nhạc; có test |
+| Kết nối HID | `src/hid.rs` | Mở 3 interface riêng; đã chạy với bàn phím thật |
+| CLI `ek375-cli` | `src/bin/ek375-cli.rs` | `list`, `read-colors`, `watch-colors`, `sync-time`, `set-effect`, `paint` |
+| Ứng dụng `ek375-ui` | `ui/` | 9 màn hình, tiếng Việt và tiếng Anh |
+| Tài liệu | `docs/` | Đặc tả giao thức (`SPEC.md`), giao diện (`UI.md`), build (`BUILD.md`), ảnh chuẩn |
 
-> ⚠️ **Lệnh ghi xuống bàn phím chưa được thử trên thiết bị thật.** Gồm keymap, hiệu ứng đèn,
-> màu từng phím, đồng bộ giờ, firmware. Hiện CLI và UI chỉ đọc dữ liệu. Đừng gọi các hàm ghi
-> trong `Device` với bàn phím thật khi chưa đọc mục [Rủi ro](#rủi-ro).
-
+> ⚠️ **Gán phím và macro mặc định ở chế độ thử (dry-run):** lệnh chỉ được ghi nhật ký, không gửi
+> xuống bàn phím, cho tới khi bật "Gửi lệnh thật" ở trang Cài đặt. Đèn, màu từng phím, đèn theo
+> nhạc, ảnh TFT và đồng bộ giờ được gửi thật. Xem mục [Rủi ro](#7-rủi-ro) trước khi bật.
 ---
 
 ## 1. Yêu cầu
@@ -251,9 +253,9 @@ cd ui && cargo run --release
 
 ## 7. Rủi ro
 
-- **Lệnh ghi chưa được thử trên thiết bị thật.** Keymap, đèn, màu từng phím, đồng bộ giờ đều
-  dựa trên đặc tả trong `docs/SPEC.md`. Gửi sai có thể làm bàn phím mất cấu hình. Nên thử lần đầu với
-  lệnh ít rủi ro nhất là đồng bộ giờ, và chuẩn bị sẵn app gốc để khôi phục.
+- **Gán phím và macro chưa được thử trên thiết bị thật.** Gửi sai có thể làm bàn phím mất cấu hình.
+  Chỉ bật "Gửi lệnh thật" khi đang theo dõi bàn phím, và chuẩn bị sẵn app chính hãng để khôi phục.
+  Đèn, màu từng phím, ảnh TFT và đồng bộ giờ đã chạy trên bàn phím thật.
 - **Firmware:** không có và không nên thêm chức năng nạp firmware khi chưa hiểu rõ giao thức.
 - **Tài sản của E-Dra:** ảnh, icon, font, ảnh GIF trong `E-Dra EK375Pro Driver/` được nhúng vào
   bản build `ek375-ui`. Chỉ dùng cá nhân; muốn phát hành công khai phải thay bằng tài sản tự làm.
@@ -276,7 +278,17 @@ E-Dra-EK375-Pro/
 │  ├─ src/gditext.rs       vẽ chữ GDI+ ClearType (chỉ Windows)
 │  ├─ src/screens/*.rs     9 màn hình
 │  ├─ src/widgets/*.rs     bàn phím, bánh xe màu, thanh trượt, GIF...
-│  ├─ assets/lang/*.json   chuỗi 4 ngôn ngữ trích từ app gốc
+│  ├─ assets/lang/*.json   chuỗi tiếng Việt và tiếng Anh
 │  └─ tools/diff.py        so pixel với ảnh chuẩn
-└─ docs/                   SPEC.md, UI.md, ref-screens/
+├─ docs/                   SPEC.md, UI.md, BUILD.md, ref-screens/
+├─ tools/                  build-app.ps1 (build và đóng gói)
+└─ LICENSE                 giấy phép MIT
 ```
+
+## 9. Giấy phép
+
+Mã nguồn của dự án được phát hành theo **giấy phép MIT**, xem [LICENSE](LICENSE).
+
+Giấy phép này chỉ áp dụng cho mã nguồn và tài liệu trong repo. Tên, logo, ảnh, icon, font và
+ảnh GIF của E-Dra (thư mục `E-Dra EK375Pro Driver/`, được nhúng vào bản build `ek375-ui`) là tài sản
+của E-Dra, không thuộc giấy phép MIT và không được phát hành cùng dự án.

@@ -15,7 +15,7 @@ use crate::widgets::color_panel::{self, ColorPanel};
 use crate::widgets::key_colors;
 use crate::widgets::skin::{self, Backdrop};
 use crate::widgets::keyboard::{self, KeyboardView};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Ui};
 use ek375::keymap::PHYSICAL_KEYS;
 use ek375::perkey::{Action, KeyColors, Kind, Request, KEY_COUNT};
 

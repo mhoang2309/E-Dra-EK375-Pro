@@ -22,6 +22,24 @@ fn wheel_img() -> Arc<RgbaImage> {
     IMG.get_or_init(|| Arc::new(skin::decode(skin::skin!("img_circlepalette.png")))).clone()
 }
 
+/// Marker position (window coordinates) of the wheel pixel closest to `rgb`, for a wheel drawn
+/// at `pos`: lets an editor open with the ring on the colour being edited.
+pub fn marker_for(pos: Pos2, rgb: [u8; 3]) -> Pos2 {
+    let img = wheel_img();
+    let dist = |p: [u8; 4]| (0..3).map(|i| (p[i] as i32 - rgb[i] as i32).pow(2)).sum::<i32>();
+    let (mut best, mut at) = (i32::MAX, (SIZE / 2.0, 0.0));
+    for (x, y, px) in img.enumerate_pixels() {
+        if px.0[3] > 200 {
+            let d = dist(px.0);
+            if d < best {
+                best = d;
+                at = (x as f32, y as f32);
+            }
+        }
+    }
+    pos2(pos.x + at.0 + 0.5, pos.y + at.1 + 0.5)
+}
+
 /// Draw the wheel with its top-left at `pos` on a panel of `panel_alpha`. Returns true when the
 /// user picked a new colour (`st` is updated).
 pub fn show(ui: &mut Ui, s: &Shared, id: Id, pos: Pos2, panel_alpha: u8, st: &mut WheelState) -> bool {

@@ -12,9 +12,9 @@ use super::Shared;
 use crate::assets::{state, Baked};
 use crate::strings::{kb, language, VIETNAMESE};
 use crate::theme::{self, ACCENT, PANEL_ALPHA};
-use crate::widgets::keyboard;
+use crate::widgets::{color_panel, keyboard};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Shape, Stroke, Ui};
-use ek375::music::{self as m, Rgb, Settings};
+use ek375::music::{self as m, ColorSpec, Paint, Rgb, Settings};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
@@ -76,8 +76,8 @@ pub struct Choices {
     pub amplitude: f32,
     pub brightness: f32,
     pub speed: f32,
-    pub fore_colors: [Rgb; 3],
-    pub back_color: Rgb,
+    pub fore_colors: [ColorSpec; 3],
+    pub back_color: ColorSpec,
 }
 
 impl Default for Choices {
@@ -121,11 +121,32 @@ impl Choices {
         Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
     }
 
+    /// `s` + hex for one colour, `r` random, `w` rainbow (the hex is the kept solid colour).
+    fn spec_text(c: ColorSpec) -> String {
+        let k = match c.paint {
+            Paint::Solid => 's',
+            Paint::Random => 'r',
+            Paint::Rainbow => 'w',
+        };
+        format!("{k}{}", Self::hex(c.rgb))
+    }
+
+    /// Also reads a bare hex colour (files written before the colour kinds existed).
+    fn spec_parse(s: &str) -> Option<ColorSpec> {
+        let (paint, hex) = match s.as_bytes().first()? {
+            b's' => (Paint::Solid, &s[1..]),
+            b'r' => (Paint::Random, &s[1..]),
+            b'w' => (Paint::Rainbow, &s[1..]),
+            _ => (Paint::Solid, s),
+        };
+        Some(ColorSpec { paint, rgb: Self::unhex(hex)? })
+    }
+
     pub fn serialize(&self) -> String {
-        let f = self.fore_colors.map(Self::hex).join(",");
+        let f = self.fore_colors.map(Self::spec_text).join(",");
         format!(
             "{{\n  \"fore\": {},\n  \"back\": {},\n  \"amplitude\": {:.4},\n  \"brightness\": {:.4},\n  \"speed\": {:.4},\n  \"fore_colors\": \"{f}\",\n  \"back_color\": \"{}\"\n}}\n",
-            self.fore, self.back, self.amplitude, self.brightness, self.speed, Self::hex(self.back_color)
+            self.fore, self.back, self.amplitude, self.brightness, self.speed, Self::spec_text(self.back_color)
         )
     }
 
@@ -148,12 +169,12 @@ impl Choices {
         c.brightness = frac("brightness").unwrap_or(c.brightness);
         c.speed = frac("speed").unwrap_or(c.speed);
         if let Some(v) = raw("fore_colors") {
-            let cols: Vec<Rgb> = v.split(',').filter_map(Self::unhex).collect();
+            let cols: Vec<ColorSpec> = v.split(',').filter_map(Self::spec_parse).collect();
             if let [a, b, d] = cols[..] {
                 c.fore_colors = [a, b, d];
             }
         }
-        if let Some(v) = raw("back_color").and_then(|v| Self::unhex(&v)) {
+        if let Some(v) = raw("back_color").and_then(|v| Self::spec_parse(&v)) {
             c.back_color = v;
         }
         c
@@ -188,7 +209,12 @@ struct State {
     open: Option<(usize, bool)>,
     /// Colour being edited: 0..=2 visualisation colours, 3 background colour.
     picking: Option<usize>,
+    /// Wheel marker of each colour slot (window coordinates); placed on the colour when unset.
+    markers: [Option<(f32, f32)>; 4],
 }
+
+/// `--screenshot music-colors`: open the colour editor on a demo gradient.
+pub static COLOR_DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
     /// Profile toolbar icons (add, delete, edit), baked once on first use.
@@ -278,50 +304,196 @@ fn slider(ui: &mut Ui, track: Rect, key: &str, f: &mut f32) {
     p.circle_filled(pos2(tx, cy), 7.0, Color32::WHITE);
 }
 
-/// Colour boxes of the custom modes, right-aligned to `right` on the label row at `y`.
-/// `slots` are indices into `colors` (0..=2 visualisation, 3 background).
+/// Draws how `spec` looks into `r`: its colour, colourful stripes (random) or a rainbow.
+fn paint_chip(p: &egui::Painter, r: Rect, spec: &ColorSpec) {
+    match spec.paint {
+        Paint::Solid => {
+            p.rect_filled(r, 0.0, c32(spec.rgb));
+        }
+        Paint::Random | Paint::Rainbow => {
+            // Random: a fixed jumble of vivid hues; rainbow: hues in order.
+            const JUMBLE: [i32; 8] = [200, 40, 300, 120, 0, 260, 80, 170];
+            let n = if spec.paint == Paint::Random { JUMBLE.len() } else { 12 };
+            let w = r.width() / n as f32;
+            for i in 0..n {
+                let hue = if spec.paint == Paint::Random { JUMBLE[i] } else { i as i32 * 360 / n as i32 };
+                let s = Rect::from_min_size(pos2(r.min.x + w * i as f32, r.min.y), vec2(w + 0.5, r.height()));
+                p.rect_filled(s, 0.0, c32(m::hsv(hue, 255)));
+            }
+        }
+    }
+}
+
+/// Visualisation colours are slots 0..=2 (low, mid, high), the background colour is slot 3.
+fn slot_spec(c: &mut Choices, slot: usize) -> &mut ColorSpec {
+    if slot == 3 { &mut c.back_color } else { &mut c.fore_colors[slot] }
+}
+
+/// Whether colour `slot` is used by the chosen modes (the editor closes otherwise).
+fn slot_in_use(c: &Choices, slot: usize) -> bool {
+    match slot {
+        3 => matches!(c.back, m::MODE_CUSTOM_COLOR | m::MODE_CUSTOM_GRADIENT),
+        2 => matches!(c.fore, m::MODE_CUSTOM_COLOR | m::MODE_CUSTOM_GRADIENT),
+        _ => c.fore == m::MODE_CUSTOM_GRADIENT,
+    }
+}
+
+/// The colour slot to edit first when `mode` is picked in list `which` (0 visualisation).
+fn first_slot(which: usize, mode: u32) -> Option<usize> {
+    match (which, mode) {
+        (0, m::MODE_CUSTOM_GRADIENT) => Some(0),
+        (0, m::MODE_CUSTOM_COLOR) => Some(2),
+        (1, m::MODE_CUSTOM_COLOR | m::MODE_CUSTOM_GRADIENT) => Some(3),
+        _ => None,
+    }
+}
+
+/// Colour boxes of the custom modes, right-aligned to `right` on the label row at `y`; a click
+/// opens the colour editor on that colour.
 fn swatches(ui: &mut Ui, s: &Shared, st: &mut State, right: f32, y: f32, slots: &[usize]) {
     let vi = language() == VIETNAMESE;
-    let tips: [&str; 4] = if vi {
-        ["Màu khi nhạc nhỏ (dưới)", "Màu ở giữa", "Màu khi nhạc to (trên)", "Màu nền"]
-    } else {
-        ["Colour for quiet (bottom)", "Middle colour", "Colour for loud (top)", "Background colour"]
-    };
+    let tip = if vi { "Bấm để chọn màu" } else { "Click to choose the colour" };
     for (k, &slot) in slots.iter().enumerate() {
         let r = rect(right - 26.0 * (slots.len() - k) as f32, y - 9.0, 22.0, 18.0);
         let resp = ui.interact(r, Id::new("music_swatch").with(slot), Sense::click());
-        let col = if slot == 3 { st.c.back_color } else { st.c.fore_colors[slot] };
+        let spec = *slot_spec(&mut st.c, slot);
         let p = ui.painter();
-        p.rect_filled(r, 2.0, c32(col));
-        let edge = if st.picking == Some(slot) || s.hovered(&resp) { ACCENT } else { Color32::WHITE };
-        p.rect_stroke(r, 2.0, Stroke::new(1.5_f32, edge));
-        let tip = if slots.len() == 1 && slot == 2 { if vi { "Màu" } else { "Colour" } } else { tips[slot] };
+        paint_chip(p, r, &spec);
+        p.rect_stroke(r, 2.0, Stroke::new(1.5_f32, if s.hovered(&resp) { ACCENT } else { Color32::WHITE }));
         crate::widgets::tip::show(ui, s, &resp, tip);
         if resp.clicked() {
-            st.picking = if st.picking == Some(slot) { None } else { Some(slot) };
+            st.picking = Some(slot);
             st.open = None;
         }
     }
 }
 
-/// Colour picker window of the swatch being edited (closes on a click outside it).
-fn picker(ui: &mut Ui, st: &mut State) {
+/// A flat button / option row: orange when `on`, lighter grey on hover. Returns the response.
+fn option_row(ui: &mut Ui, s: &Shared, r: Rect, key: (&str, usize), on: bool) -> (egui::Response, Color32) {
+    let resp = ui.interact(r, Id::new("music_opt").with(key), Sense::click());
+    let fill = if on { ACCENT } else if s.hovered(&resp) { ROW_HOVER } else { BAR };
+    ui.painter().rect_filled(r, 3.0, fill);
+    (resp, fill)
+}
+
+/// Colour editor shown in the bottom panel instead of the lists and sliders: the colour block of
+/// the custom lighting screens (wheel, R/G/B, presets) on the left, and on the right the colour
+/// being edited, its kind (one colour, random colours, rainbow) and "Done".
+fn color_editor(ui: &mut Ui, s: &Shared, st: &mut State) {
     let Some(slot) = st.picking else { return };
-    let col = if slot == 3 { &mut st.c.back_color } else { &mut st.c.fore_colors[slot] };
-    let mut c = c32(*col);
-    let at = if slot == 3 { pos2(870.0, 120.0) } else { pos2(470.0, 120.0) };
-    let area = egui::Area::new(Id::new("music_picker")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
-            egui::widgets::color_picker::color_picker_color32(ui, &mut c, egui::widgets::color_picker::Alpha::Opaque);
-        });
+    let vi = language() == VIETNAMESE;
+
+    // Wheel / fields / presets: any pick makes it a single colour again.
+    let spec = *slot_spec(&mut st.c, slot);
+    // The colour block's wheel is at (310, 440) on these screens.
+    let (mx, my) = st.markers[slot].unwrap_or_else(|| {
+        let p = crate::widgets::color_wheel::marker_for(pos2(310.0, 440.0), spec.rgb);
+        (p.x, p.y)
     });
-    *col = [c.r(), c.g(), c.b()];
-    let on_swatch = ui.ctx().pointer_latest_pos().is_some_and(|p| p.y < 520.0 && p.y > 470.0);
-    if ui.input(|i| i.pointer.primary_clicked()) && !area.response.hovered() && !on_swatch {
+    let mut cp = color_panel::ColorPanel::new(spec.rgb, pos2(mx, my), true);
+    color_panel::show(ui, s, &mut cp, 0.0);
+    st.markers[slot] = Some((cp.wheel.marker.x, cp.wheel.marker.y));
+    if cp.picked || cp.wheel.rgb != spec.rgb {
+        *slot_spec(&mut st.c, slot) = ColorSpec::solid(cp.wheel.rgb);
+    }
+
+    let p = ui.painter().clone();
+    let x = 910.0;
+    let title = match (slot, vi) {
+        (3, true) => "Màu nền",
+        (3, false) => "Background colour",
+        (_, true) => "Màu theo nhạc",
+        (_, false) => "Visualisation colour",
+    };
+    gditext::text_fit(&p, pos2(x, 455.0), Align2::LEFT_CENTER, title, theme::semibold(16.0), 260.0, Color32::WHITE, gditext::panel());
+
+    // Gradient: which of the three colours (bottom / middle / top) is being edited.
+    if slot < 3 && st.c.fore == m::MODE_CUSTOM_GRADIENT {
+        let names = if vi { ["Thấp", "Giữa", "Cao"] } else { ["Low", "Mid", "High"] };
+        for (i, name) in names.iter().enumerate() {
+            let r = rect(x + 87.0 * i as f32, 472.0, 82.0, 30.0);
+            let (resp, fill) = option_row(ui, s, r, ("slot", i), slot == i);
+            paint_chip(&p, rect(r.min.x + 6.0, r.max.y - 8.0, r.width() - 12.0, 4.0), &st.c.fore_colors[i]);
+            gditext::text_fit(&p, pos2(r.center().x, r.min.y + 11.0), Align2::CENTER_CENTER, *name, theme::semibold(14.0), r.width() - 8.0, Color32::WHITE, Backdrop::flat(fill));
+            if resp.clicked() {
+                st.picking = Some(i);
+            }
+        }
+    }
+
+    // Kind: one colour (the wheel's), random colours per key column, or a rainbow.
+    let kinds = [
+        (Paint::Solid, if vi { "Một màu" } else { "Single colour" }),
+        (Paint::Random, if vi { "Đa sắc ngẫu nhiên" } else { "Random colours" }),
+        (Paint::Rainbow, if vi { "Cầu vồng" } else { "Rainbow" }),
+    ];
+    let cur = *slot_spec(&mut st.c, st.picking.unwrap_or(slot));
+    for (i, (paint, name)) in kinds.iter().enumerate() {
+        let r = rect(x, 515.0 + 36.0 * i as f32, 260.0, 30.0);
+        let (resp, fill) = option_row(ui, s, r, ("kind", i), cur.paint == *paint);
+        let chip = rect(r.min.x + 8.0, r.center().y - 8.0, 34.0, 16.0);
+        paint_chip(&p, chip, &ColorSpec { paint: *paint, rgb: cur.rgb });
+        p.rect_stroke(chip, 0.0, Stroke::new(1.0_f32, Color32::WHITE));
+        gditext::text_fit(&p, pos2(chip.max.x + 10.0, r.center().y - 1.0), Align2::LEFT_CENTER, *name, theme::semibold(15.0), r.max.x - chip.max.x - 16.0, Color32::WHITE, Backdrop::flat(fill));
+        if resp.clicked() {
+            slot_spec(&mut st.c, st.picking.unwrap_or(slot)).paint = *paint;
+        }
+    }
+
+    // Done: back to the lists and sliders (the choices are already applied and saved).
+    let r = rect(1072.0, 661.0, 98.0, 28.0);
+    let resp = ui.interact(r, Id::new("music_done"), Sense::click());
+    let fill = if s.hovered(&resp) { Color32::from_gray(0xEE) } else { Color32::from_gray(0xDB) };
+    p.rect_filled(r, 3.0, Color32::from_gray(0x54));
+    p.rect_filled(r.shrink(1.0), 2.0, fill);
+    gditext::text_fit(&p, r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, if vi { "Xong" } else { "Done" }, theme::semibold(16.0), r.width() - 8.0, Color32::from_gray(0x30), Backdrop::flat(fill));
+    if resp.clicked() {
         st.picking = None;
     }
 }
 
+/// The lists and sliders of the bottom panel: visualisation on the left, background on the right.
+fn controls(ui: &mut Ui, s: &Shared, st: &mut State) {
+    let p = ui.painter().clone();
+    let label = |p: &egui::Painter, x: f32, y: f32, t: &str| {
+        gditext::text_fit(p, pos2(x, y), Align2::LEFT_CENTER, t, theme::semibold(16.0), 270.0, Color32::WHITE, gditext::panel());
+    };
+    label(&p, 353.0, 499.0, &kb(661));
+    label(&p, 753.0, 499.0, &kb(662));
+    // Colour boxes of the custom modes, on the label row at the right end of each list.
+    match st.c.fore {
+        m::MODE_CUSTOM_GRADIENT => swatches(ui, s, st, 710.0, 499.0, &[0, 1, 2]),
+        m::MODE_CUSTOM_COLOR => swatches(ui, s, st, 710.0, 499.0, &[2]),
+        _ => {}
+    }
+    if matches!(st.c.back, m::MODE_CUSTOM_COLOR | m::MODE_CUSTOM_GRADIENT) {
+        swatches(ui, s, st, 1110.0, 499.0, &[3]);
+    }
+
+    // Picking a custom mode opens its colour editor at once.
+    for (which, r, modes) in [(0, rect(350.0, 510.0, 360.0, 30.0), &FORE_MODES[..]), (1, rect(750.0, 510.0, 360.0, 30.0), &BACK_MODES[..])] {
+        if dropdown(ui, s, r, which, st, modes) {
+            let mode = if which == 0 { st.c.fore } else { st.c.back };
+            if let Some(slot) = first_slot(which, mode) {
+                st.picking = Some(slot);
+            }
+        }
+    }
+
+    // Amplitude (value 30) and background brightness (100 %) as in the original; speed added
+    // under the amplitude (50 % = the original's fixed speed).
+    let p = ui.painter().clone();
+    label(&p, 353.0, 579.0, &kb(667));
+    label(&p, 753.0, 579.0, &kb(663));
+    label(&p, 353.0, 650.0, &kb(666));
+    slider(ui, rect(352.0, 599.0, 355.0, 8.0), "amplitude", &mut st.c.amplitude);
+    slider(ui, rect(752.0, 599.0, 355.0, 8.0), "brightness", &mut st.c.brightness);
+    slider(ui, rect(352.0, 670.0, 355.0, 8.0), "speed", &mut st.c.speed);
+    let value = |x: f32, y: f32, t: String| gditext::text(&p, pos2(x, y), Align2::CENTER_CENTER, t, theme::semibold(16.0), Color32::WHITE, gditext::panel());
+    value(530.0, 618.5, st.c.amplitude_value().to_string());
+    value(929.5, 618.5, format!("{}%", (st.c.brightness * 100.0).round() as i32));
+    value(530.0, 689.5, format!("{}%", (st.c.speed * 100.0).round() as i32));
+}
 // ---------------------------------------------------------------------------------------------
 // Screen
 // ---------------------------------------------------------------------------------------------
@@ -329,9 +501,15 @@ fn picker(ui: &mut Ui, st: &mut State) {
 pub fn show(ui: &mut Ui, s: &mut Shared) {
     let id = Id::new("screen_music");
     let mut st: State = ui.ctx().data_mut(|d| d.get_temp::<State>(id)).unwrap_or_else(|| {
-        // Screenshots always show the original's defaults.
+        // Screenshots always show the original's defaults (or the colour editor demo).
         let c = if s.frozen { Choices::default() } else { load() };
-        State { c, saved: c, open: None, picking: None }
+        let mut st = State { c, saved: c, open: None, picking: None, markers: [None; 4] };
+        if s.frozen && COLOR_DEMO.load(std::sync::atomic::Ordering::Relaxed) {
+            st.c.fore = m::MODE_CUSTOM_GRADIENT;
+            st.c.fore_colors = [ColorSpec::solid([0, 0, 255]), ColorSpec { paint: Paint::Random, rgb: [0, 255, 255] }, ColorSpec { paint: Paint::Rainbow, rgb: [255, 255, 255] }];
+            st.picking = Some(1);
+        }
+        st
     });
     let _kb = keyboard::show(ui, s);
 
@@ -361,43 +539,16 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     p.circle_filled(pos2(95.0, 114.0), 7.0, Color32::WHITE);
     gditext::text(&p, pos2(122.0, 114.0), Align2::LEFT_CENTER, if language() == VIETNAMESE { "Cấu hình mặc định" } else { "Default profile" }, theme::semibold(16.0), Color32::WHITE, Backdrop::flat(ACCENT));
 
-    // Bottom panel: left column visualisation, right column background.
+    // Bottom panel: the lists and sliders, or the colour editor of a custom colour.
     s.tint(&p, rect(300.0, 430.0, 890.0, 289.0), PANEL_ALPHA);
-    let label = |p: &egui::Painter, x: f32, y: f32, t: &str| {
-        gditext::text_fit(p, pos2(x, y), Align2::LEFT_CENTER, t, theme::semibold(16.0), 270.0, Color32::WHITE, gditext::panel());
-    };
-    label(&p, 353.0, 499.0, &kb(661));
-    label(&p, 753.0, 499.0, &kb(662));
-    // Colour boxes of the custom modes, on the label row at the right end of each list.
-    match st.c.fore {
-        m::MODE_CUSTOM_GRADIENT => swatches(ui, s, &mut st, 710.0, 499.0, &[0, 1, 2]),
-        m::MODE_CUSTOM_COLOR => swatches(ui, s, &mut st, 710.0, 499.0, &[2]),
-        _ => {}
-    }
-    if matches!(st.c.back, m::MODE_CUSTOM_COLOR | m::MODE_CUSTOM_GRADIENT) {
-        swatches(ui, s, &mut st, 1110.0, 499.0, &[3]);
-    }
-    if st.picking.is_some_and(|k| (k == 3 && !matches!(st.c.back, m::MODE_CUSTOM_COLOR | m::MODE_CUSTOM_GRADIENT)) || (k < 3 && !matches!(st.c.fore, m::MODE_CUSTOM_COLOR | m::MODE_CUSTOM_GRADIENT))) {
+    if st.picking.is_some_and(|k| !slot_in_use(&st.c, k)) {
         st.picking = None;
     }
-
-    dropdown(ui, s, rect(350.0, 510.0, 360.0, 30.0), 0, &mut st, &FORE_MODES);
-    dropdown(ui, s, rect(750.0, 510.0, 360.0, 30.0), 1, &mut st, &BACK_MODES);
-
-    // Amplitude (value 30) and background brightness (100 %) as in the original; speed added
-    // under the amplitude (50 % = the original's fixed speed).
-    let p = ui.painter().clone();
-    label(&p, 353.0, 579.0, &kb(667));
-    label(&p, 753.0, 579.0, &kb(663));
-    label(&p, 353.0, 650.0, &kb(666));
-    slider(ui, rect(352.0, 599.0, 355.0, 8.0), "amplitude", &mut st.c.amplitude);
-    slider(ui, rect(752.0, 599.0, 355.0, 8.0), "brightness", &mut st.c.brightness);
-    slider(ui, rect(352.0, 670.0, 355.0, 8.0), "speed", &mut st.c.speed);
-    let value = |x: f32, y: f32, t: String| gditext::text(&p, pos2(x, y), Align2::CENTER_CENTER, t, theme::semibold(16.0), Color32::WHITE, gditext::panel());
-    value(530.0, 618.5, st.c.amplitude_value().to_string());
-    value(929.5, 618.5, format!("{}%", (st.c.brightness * 100.0).round() as i32));
-    value(530.0, 689.5, format!("{}%", (st.c.speed * 100.0).round() as i32));
-    picker(ui, &mut st);
+    if st.picking.is_some() {
+        color_editor(ui, s, &mut st);
+    } else {
+        controls(ui, s, &mut st);
+    }
 
     // Keep the choices: written once a change is finished (not on every frame of a drag).
     if !s.frozen && st.c != st.saved && !ui.input(|i| i.pointer.any_down()) {
@@ -489,9 +640,39 @@ mod tests {
         // Three boxes right-aligned to x 710 on the label row: the middle one is colour 1.
         click(&ctx, &mut s, pos2(710.0 - 2.0 * 26.0 + 11.0, 499.0));
         assert_eq!(state(&ctx).picking, Some(1));
-        // A click elsewhere on the panel closes it.
-        click(&ctx, &mut s, pos2(1000.0, 680.0));
+        // The editor: "Đa sắc ngẫu nhiên" (second kind row) makes colour 1 random...
+        click(&ctx, &mut s, pos2(1000.0, 515.0 + 36.0 + 15.0));
+        assert_eq!(state(&ctx).c.fore_colors[1].paint, Paint::Random);
+        // ..."Cao" switches to colour 2 and "Cầu vồng" makes it a rainbow...
+        click(&ctx, &mut s, pos2(910.0 + 2.0 * 87.0 + 41.0, 487.0));
+        assert_eq!(state(&ctx).picking, Some(2));
+        click(&ctx, &mut s, pos2(1000.0, 515.0 + 2.0 * 36.0 + 15.0));
+        let st = state(&ctx);
+        assert_eq!((st.c.fore_colors[1].paint, st.c.fore_colors[2].paint), (Paint::Random, Paint::Rainbow));
+        // ...a preset swatch (row 1, first = red) makes it one colour again...
+        click(&ctx, &mut s, pos2(595.0, 535.0));
+        assert_eq!(state(&ctx).c.fore_colors[2], ColorSpec::solid([0xFF, 0, 0]));
+        // ...and "Xong" goes back to the lists.
+        click(&ctx, &mut s, pos2(1121.0, 675.0));
         assert_eq!(state(&ctx).picking, None);
+    }
+
+    #[test]
+    fn picking_a_custom_mode_opens_its_colour_editor() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut s = Shared::new(&ctx, true);
+        frame(&ctx, &mut s, vec![]);
+        // Background list: "Màu tùy chọn" is the second-last entry; scroll the list to its end.
+        click(&ctx, &mut s, pos2(900.0, 525.0));
+        let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -2000.0), modifiers: Default::default() };
+        frame(&ctx, &mut s, vec![egui::Event::PointerMoved(pos2(900.0, 300.0)), wheel]);
+        for _ in 0..10 {
+            frame(&ctx, &mut s, vec![]);
+        }
+        click(&ctx, &mut s, pos2(900.0, 510.0 - 2.0 - 26.0 - 13.0));
+        let st = state(&ctx);
+        assert_eq!((st.c.back, st.picking), (m::MODE_CUSTOM_COLOR, Some(3)));
     }
 
     #[test]
@@ -511,11 +692,15 @@ mod tests {
             amplitude: 0.25,
             brightness: 0.5,
             speed: 0.75,
-            fore_colors: [[1, 2, 3], [0xAB, 0xCD, 0xEF], [255, 0, 16]],
-            back_color: [9, 8, 7],
+            fore_colors: [ColorSpec::solid([1, 2, 3]), ColorSpec { paint: Paint::Random, rgb: [0xAB, 0xCD, 0xEF] }, ColorSpec { paint: Paint::Rainbow, rgb: [255, 0, 16] }],
+            back_color: ColorSpec { paint: Paint::Random, rgb: [9, 8, 7] },
         };
         assert_eq!(Choices::parse(&c.serialize()), c);
         let bad = Choices::parse("{\"fore\": 0, \"back\": 99, \"speed\": 7, \"fore_colors\": \"zz\"}");
         assert_eq!(bad, Choices::default());
+        // Files written before the colour kinds: bare hex colours are single colours.
+        let old = Choices::parse("{\"fore_colors\": \"0000ff,00ff00,ff0000\", \"back_color\": \"102030\"}");
+        assert_eq!(old.fore_colors[2], ColorSpec::solid([255, 0, 0]));
+        assert_eq!(old.back_color, ColorSpec::solid([0x10, 0x20, 0x30]));
     }
 }

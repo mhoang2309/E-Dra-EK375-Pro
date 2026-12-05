@@ -3,7 +3,7 @@
 use super::skin::{self, Backdrop};
 use crate::screens::Shared;
 use crate::theme::{self, ACCENT};
-use eframe::egui::{pos2, vec2, Align2, Color32, Id, Pos2, Rect, Sense, Stroke, Ui};
+use eframe::egui::{pos2, vec2, Align2, Color32, Id, Pos2, Rect, Sense, Ui};
 
 pub const ROW_H: f32 = 30.0;
 

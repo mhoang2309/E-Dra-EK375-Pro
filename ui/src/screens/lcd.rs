@@ -734,7 +734,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         st.canvas = Playhead { cur: st.selected, next_at: 0.0 };
     }
     text(&p, pos2(589.0, 75.0), Align2::CENTER_CENTER, &kb(808), theme::regular(16.5), if st.preview { white } else { ACCENT }, Backdrop::Panel(PANEL_ALPHA));
-    p.line_segment([pos2(640.5, 66.0), pos2(640.5, 85.0)], Stroke::new(1.0, white));
+    p.line_segment([pos2(640.5, 66.0), pos2(640.5, 85.0)], Stroke::new(1.0_f32, white));
     text(&p, pos2(649.0, 75.0), Align2::LEFT_CENTER, &kb(809), if st.preview { theme::regular(16.5) } else { tb }, if st.preview { ACCENT } else { white }, Backdrop::Panel(PANEL_ALPHA));
     img(&p, &tex.help, Rect::from_min_size(pos2(884.0, 65.0), vec2(21.0, 21.0)), None, white);
     help_tip(ui, s, id.with("help_center"), pos2(884.0, 65.0));
@@ -789,7 +789,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         }
     }
     if st.grid {
-        let gs = Stroke::new(1.0, Color32::from_white_alpha(40));
+        let gs = Stroke::new(1.0_f32, Color32::from_white_alpha(40));
         let mut x = ir.min.x;
         while x <= ir.max.x {
             p.line_segment([pos2(x, ir.min.y), pos2(x, ir.max.y)], gs);
@@ -1179,7 +1179,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     }
 
     // ---- Actions (file dialogs and uploads run here, after all widgets) ------------------------
-    let mut say = |st: &mut State, t: String| st.msg = Some((t, now));
+    let say = |st: &mut State, t: String| st.msg = Some((t, now));
     // A new card at the end of the list, selected.
     let add_doc = |st: &mut State, rgba: Vec<Vec<u8>>, hi: Vec<Option<Vec<u8>>>, delays: Vec<u32>| {
         let mut d = Doc::from_frames(&ctx, rgba, hi, delays);

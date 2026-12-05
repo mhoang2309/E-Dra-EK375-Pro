@@ -100,6 +100,7 @@ pub fn output_report(payload: &[u8]) -> Result<[u8; OUTPUT_REPORT_LEN], Protocol
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyEntry(pub [u8; 4]);
 
+#[allow(deprecated)]
 impl KeyEntry {
     pub fn new(action_type: u8, param: u16, extra: u8) -> Self {
         let [lo, hi] = param.to_le_bytes();
