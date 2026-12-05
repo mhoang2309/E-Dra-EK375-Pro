@@ -21,7 +21,7 @@ use ek375::perkey::{Action, KeyColors, Kind, Request, KEY_COUNT};
 
 #[derive(Clone)]
 pub(crate) struct Common {
-    rgb: [u8; 3],
+    pub(crate) rgb: [u8; 3],
     marker: (f32, f32),
     show: bool,
     checks: [bool; 3],

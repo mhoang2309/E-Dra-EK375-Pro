@@ -145,14 +145,22 @@ fn update_effects(ui: &Ui, st: &mut State, picked: Option<usize>, toggled: bool)
     }
     c.applied = false;
     if toggled {
-        let breath: Vec<usize> = (0..KEY_COUNT).filter(|&k| c.sel[k] && st.fx.keys[k].mode == 7).collect();
+        // The selected breath keys, or every breath key when none of them is selected.
+        let mut breath: Vec<usize> = (0..KEY_COUNT).filter(|&k| c.sel[k] && st.fx.keys[k].mode == 7).collect();
+        if breath.is_empty() {
+            breath = (0..KEY_COUNT).filter(|&k| st.fx.keys[k].mode == 7).collect();
+        }
         for k in breath {
             st.fx.keys[k].random = st.random;
-            // Back to the painted colour when random goes off.
-            if let (false, Some(rgb)) = (st.random, c.colors[k]) {
+            // Random off: back to the painted colour, or the colour panel's colour for a key
+            // that was never painted (it would otherwise keep its last column colour).
+            if !st.random {
+                let rgb = c.colors[k].unwrap_or(c.rgb);
                 st.fx.keys[k].rgb = rgb;
+                c.colors[k] = Some(rgb);
             }
         }
+        st.synced = c.colors;
     }
     st.fx.set_speed(st.speed.round().clamp(0.0, 15.0) as u8);
 
@@ -244,5 +252,7 @@ mod tests {
         click(&ctx, &mut shared, pos2(690.0, 452.0));
         let st = state(&ctx);
         assert!(!st.random && st.fx.keys.iter().all(|k| !k.random));
+        // Never painted: they take the colour panel's colour (red) instead of the column colours.
+        assert!(st.fx.keys.iter().all(|k| k.rgb == [255, 0, 0]));
     }
 }
