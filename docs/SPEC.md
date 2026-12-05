@@ -91,6 +91,43 @@ for each 64-byte chunk:
 `0x456E40` additionally supports a verify/read step through
 `DeviceIoControl`; `0x4570D0` uses a 100 ms overall timeout.
 
+### 2.2a Verified feature write (ground truth, hid.dll proxy capture 2026-12-05)
+
+**Every command the original sends uses `0x456E40(data, 0x41, [this+0x814], [this+0x850], verify=1)`.**
+Signature: `(data, len, device_index, sleep_ms, verify)`. `device_index` (`[this+0x814]`) is
+the position in the list built by `0x457570`: one entry per enumerated interface matching
+VID/PID (and product name) whose `FeatureReportByteLength == 0x41`, i.e. `MI_03` (usage page
+`0xFF13`) of the cable keyboard. The interface with `OutputReportByteLength == 0x1001` (`MI_02`)
+is kept separately at `+0x28`. There is no `0x0A` device index: in `0x437B20` that value is the
+sleep argument. The receiver was not enumerated in the capture.
+
+Sequence per report (`verify=1`):
+
+```text
+Sleep(d); HidD_SetFeature(MI_03, 00 <64 bytes>, 65)
+Sleep(d); DeviceIoControl(IOCTL_HID_GET_FEATURE 0xB0192, 65)  -> echo, data[3] = 0x01 when accepted
+if data[3] == 0xFF: SetFeature again; Sleep(d); GET again
+```
+
+Measured with `tools/hidproxy` (logging proxy `hid.dll` + exe IAT hooks): d ≈ 11 ms while the
+app runs (≈ 36 ms in the start-up sequence). Time sync captured from the original:
+
+```text
+SET 00 04 18 00..          GET 00 04 18 00 01 ..
+SET 00 04 28 00 .. 01 ..   GET 00 04 28 00 01 .. 01 ..
+SET 00 00 01 5A 1A 0C 05 0B 10 05 .. AA 55   GET (echo of the record)
+SET 00 04 02 00..          GET 00 04 02 00 01 ..
+```
+
+Payload chunks carry **no** `0x04` marker (raw data at wire byte 1). The `0x02` end GET
+sometimes returns extra bytes (`04 02 00 01 03 01`, `04 02 00 01 12 02`).
+
+**Root cause of "writes are ignored":** the Rust transport sent the same bytes to the same
+interface but back-to-back (2 ms gap) with no verify GET; the keyboard accepted every
+SetFeature at the HID level and did nothing. `HidTransport::write_feature` now performs the
+sequence above with d = 10 ms (`src/hid.rs::feature_write_with`); a command report (`04 ..`)
+whose final status is not `0x01` is an error.
+
 ### 2.3 Output reports
 
 `0x4571F0` sends 4096-byte payloads:
@@ -414,9 +451,10 @@ shifted by one byte and used `year / 2000`; the code does `div 0x7D0` and stores
 | `62..63` | `0x55AA` marker |
 
 Rust: `TimeFields::data` / `Device::sync_time`. The original also sends it once after connecting.
-The time is obtained with the Windows local-time API (`GetLocalTime`) and packed as above. This
-function passes device index `0x0A` instead of the normal `[device+0x850]` in
-its `0x456E40` calls; this likely targets the LCD/clock HID collection.
+The time is obtained with the Windows local-time API (`GetLocalTime`) and packed as above.
+The `0x0A` this function passes to `0x456E40` is the **sleep** argument (10 ms), not a device
+index; the target is the same `MI_03` feature interface as every other command (verified by
+capture, see 2.2a). CLI: `ek375-cli sync-time [HH:MM]`.
 
 ### 5.11 `0xF5` — read per-key colors
 

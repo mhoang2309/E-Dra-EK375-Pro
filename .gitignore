@@ -12,3 +12,4 @@ __pycache__/
 
 # Packaged app output
 /dist/
+/tools/hidproxy/target/

@@ -1,4 +1,4 @@
-﻿//! Read-only command line tool for the EK375 Pro.
+﻿//! Command line tool for the EK375 Pro. Read-only except `sync-time` (one `0x28` time sync).
 
 use ek375::hid::{list_interfaces, HidTransport, Target};
 use ek375::Device;
@@ -12,7 +12,7 @@ fn target() -> Target {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: ek375-cli [--device cable|receiver] <list | read-colors <3|9> | watch-colors [--interval-ms N] [--seconds S]>");
+    eprintln!("usage: ek375-cli [--device cable|receiver] <list | read-colors <3|9> | watch-colors [--interval-ms N] [--seconds S] | sync-time [HH:MM]>");
     std::process::exit(2);
 }
 
@@ -34,6 +34,11 @@ fn main() {
             _ => usage(),
         },
         ["watch-colors", rest @ ..] => watch_colors(rest),
+        ["sync-time"] => sync_time(None),
+        ["sync-time", hm] => match hm.split_once(':').and_then(|(h, m)| Some((h.parse::<u8>().ok()?, m.parse::<u8>().ok()?))) {
+            Some((h, m)) if h < 24 && m < 60 => sync_time(Some((h, m))),
+            _ => usage(),
+        },
         _ => usage(),
     };
     std::process::exit(code);
@@ -142,6 +147,64 @@ fn read_colors(variant: u8) -> i32 {
                     c[0], c[1], c[2], c[3], c[3], c[2], c[1]
                 );
             }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(windows)]
+fn local_parts() -> (u16, u8, u8, u8, u8, u8) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        dow: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        ms: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(t: *mut SystemTime);
+    }
+    let mut t = SystemTime::default();
+    // SAFETY: valid out-pointer to a SYSTEMTIME-sized struct.
+    unsafe { GetLocalTime(&mut t) };
+    (t.year, t.month as u8, t.day as u8, t.hour as u8, t.minute as u8, t.second as u8)
+}
+
+#[cfg(not(windows))]
+fn local_parts() -> (u16, u8, u8, u8, u8, u8) {
+    (2026, 1, 1, 0, 0, 0)
+}
+
+/// `sync-time [HH:MM]`: one real `0x28` time sync (`04 18`, `04 28`, record, `04 02`, each
+/// verified). The PC's local date/time, optionally with hour:minute overridden (seconds 0),
+/// e.g. to make the change visible on the TFT. `lcd_view` = 1, as captured from the original.
+fn sync_time(hm: Option<(u8, u8)>) -> i32 {
+    let (year, month, day, mut hour, mut minute, mut second) = local_parts();
+    if let Some((h, m)) = hm {
+        (hour, minute, second) = (h, m, 0);
+    }
+    let time = ek375::protocol::TimeFields { year, month, day, hour, minute, second, lcd_view: 1 };
+    let transport = match HidTransport::open_target(target()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mut device = Device::new(transport);
+    match device.sync_time(time) {
+        Ok(()) => {
+            println!("time sync sent and acknowledged: {year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
             0
         }
         Err(e) => {

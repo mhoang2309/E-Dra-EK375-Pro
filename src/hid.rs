@@ -31,8 +31,10 @@ pub const OUTPUT_INTERFACE: i32 = 2;
 pub const INPUT_PAGE: u16 = 0xFFFF;
 pub const INPUT_INTERFACE: i32 = 1;
 
-/// Delay between consecutive feature reports.
-const FEATURE_GAP: Duration = Duration::from_millis(2);
+/// `Sleep` the original (`0x456E40`, `[this+0x850]`) puts before every SetFeature and between
+/// the SetFeature and its verify GET. Measured with the hid.dll proxy (tools/hidproxy):
+/// ~11 ms between SET and GET while the app runs (~36 ms during start-up).
+const FEATURE_DELAY: Duration = Duration::from_millis(10);
 const INPUT_TIMEOUT_MS: i32 = 1000;
 
 /// A matching HID interface found during enumeration.
@@ -451,10 +453,10 @@ impl HidTransport {
 }
 
 impl Transport for HidTransport {
+    /// Verified write exactly like the original `0x456E40(.., verify=1)`; see
+    /// [`feature_write_with`].
     fn write_feature(&mut self, report: &[u8; 65]) -> Result<(), TransportError> {
-        self.feature_dev()?.send_feature(report)?;
-        std::thread::sleep(FEATURE_GAP);
-        Ok(())
+        feature_write_with(self.feature_dev()?, report, FEATURE_DELAY)
     }
 
     fn write_output(&mut self, report: &[u8; 4097]) -> Result<(), TransportError> {
@@ -503,6 +505,52 @@ impl FeatureIo for Chan {
     fn get(&self, buf: &mut [u8]) -> Result<usize, TransportError> {
         self.get_feature(buf)
     }
+}
+
+/// Status byte of a feature GET (`data[3]`, i.e. `buf[4]` with the report id).
+fn ack_status(buf: &[u8; 65], n: usize) -> u8 {
+    let data = if n > 64 { &buf[1..n] } else { &buf[..n] };
+    if data.len() > 3 { data[3] } else { 0 }
+}
+
+/// The original's feature write with verify (`0x456E40`, `verify=1`, used by every command):
+///
+/// 1. `Sleep(d)`, SetFeature(report)
+/// 2. `Sleep(d)`, GetFeature (IOCTL 0xB0192); the device echoes the report with `data[3] = 1`
+/// 3. if `data[3] == 0xFF`: SetFeature the same report again, `Sleep(d)`, GetFeature again
+///
+/// Captured from the original (tools/hidproxy), time sync on MI_03, d ≈ 11 ms:
+/// `SET 04 18` → `GET 04 18 00 01`, `SET 04 28 ..01` → `GET 04 28 00 01 ..01`,
+/// `SET 00 01 5A ..` → `GET` (echo), `SET 04 02` → `GET 04 02 00 01`.
+/// Without the GET and the pause the keyboard accepts the SetFeature but ignores it.
+///
+/// A command report (`data[0] == 0x04`) whose final status is not 1 is an error. Payload
+/// chunks are echoed unchanged, so their "status" is just a data byte and is not checked
+/// (the original's return value is ignored by its callers).
+fn feature_write_with(dev: &dyn FeatureIo, report: &[u8; 65], delay: Duration) -> Result<(), TransportError> {
+    std::thread::sleep(delay);
+    dev.send(report)?;
+    std::thread::sleep(delay);
+    let mut buf = [0u8; 65];
+    let n = dev.get(&mut buf)?;
+    let mut st = ack_status(&buf, n);
+    if st == 0xFF {
+        dev.send(report)?;
+        std::thread::sleep(delay);
+        let mut buf = [0u8; 65];
+        let n = dev.get(&mut buf)?;
+        st = ack_status(&buf, n);
+    }
+    if trace_on() {
+        eprintln!("feature write {:02X?} -> status 0x{st:02X}", &report[..10]);
+    }
+    if report[1] == 0x04 && st != 1 {
+        return Err(TransportError::Io(format!(
+            "command 0x{:02X} not acknowledged: status 0x{st:02X}",
+            report[2]
+        )));
+    }
+    Ok(())
 }
 
 /// `Sleep` value the original passes to `0x456E40` for the end-of-read report
@@ -674,6 +722,59 @@ mod tests {
         let mut out = [0u8; 576];
         assert!(feature_read_with(&m, &request(), &mut out).is_err());
         assert_eq!(m.sent.borrow().len(), 3, "no more than one resend");
+    }
+
+    fn ack(cmd: u8, flag: u8) -> [u8; 65] {
+        let mut b = [0u8; 65];
+        b[1] = 0x04;
+        b[2] = cmd;
+        b[4] = flag;
+        b
+    }
+
+    fn cmd(c: u8) -> [u8; 65] {
+        let mut r = [0u8; 65];
+        r[1] = 0x04;
+        r[2] = c;
+        r
+    }
+
+    fn writer(gets: &[[u8; 65]]) -> Mock {
+        Mock { sent: RefCell::new(Vec::new()), gets: RefCell::new(gets.iter().copied().collect()) }
+    }
+
+    #[test]
+    fn every_write_is_followed_by_a_verify_get() {
+        // captured: SET 04 18 -> GET 04 18 00 01
+        let m = writer(&[ack(0x18, 1)]);
+        feature_write_with(&m, &cmd(0x18), Duration::ZERO).unwrap();
+        assert_eq!(m.sent.borrow().len(), 1);
+        assert!(m.gets.borrow().is_empty(), "exactly one GET after the SET");
+    }
+
+    #[test]
+    fn busy_status_resends_once() {
+        let m = writer(&[ack(0x28, 0xFF), ack(0x28, 1)]);
+        feature_write_with(&m, &cmd(0x28), Duration::ZERO).unwrap();
+        let sent = m.sent.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1]);
+    }
+
+    #[test]
+    fn unacknowledged_command_is_an_error() {
+        let m = writer(&[ack(0x02, 0)]);
+        assert!(feature_write_with(&m, &cmd(0x02), Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn payload_chunk_echo_is_not_a_status() {
+        // captured: SET 00 01 5A 1A .. -> GET echoes it (data[3] = 0x1A)
+        let mut data = [0u8; 65];
+        data[2..5].copy_from_slice(&[0x01, 0x5A, 0x1A]);
+        let m = writer(&[data]);
+        feature_write_with(&m, &data, Duration::ZERO).unwrap();
+        assert_eq!(m.sent.borrow().len(), 1);
     }
 
     #[test]

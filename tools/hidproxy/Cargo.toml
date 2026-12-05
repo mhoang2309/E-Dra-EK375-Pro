@@ -1,0 +1,17 @@
+[package]
+name = "hidproxy"
+version = "0.1.0"
+edition = "2021"
+description = "Logging hid.dll proxy for tracing the vendor app (32-bit, debug tool only)"
+publish = false
+
+[lib]
+name = "hid"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+# standalone: not part of the root package
+[workspace]
+
+[profile.release]
+panic = "abort"
