@@ -38,6 +38,9 @@ struct State {
     last: Option<Instant>,
     /// Last frame queued to the keyboard.
     sent: Option<KeyColors>,
+    /// A mode was picked: from then on the switch follows the mode (it shows on entry, as in
+    /// the original, until the list notifies a change).
+    touched: bool,
 }
 
 /// Paint (or clear) one key of the effect state.
@@ -69,6 +72,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         synced: [None; KEY_COUNT],
         last: None,
         sent: None,
+        touched: false,
     });
     let view = keyboard::show(ui, s);
     customlightmode::canvas(ui, s, &mut st.common, &view);
@@ -82,30 +86,38 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     let items: Vec<String> = [200u32, 203, 204, 205, 206, 207, 208, 209, 210, 211].iter().map(|&i| kb(i)).collect();
     let picked = radio_list::list_click(ui, s, id.with("modes"), pos2(71.0, 390.0), 219.0, &items, &mut st.mode, Color32::from_gray(0x33));
 
-    // Random colour switch (off). Like the original it only takes effect on the next mode click
-    // or colour pick.
-    gditext::text(&p, pos2(583.0, 455.0), Align2::LEFT_CENTER, &kb(260), theme::semibold(15.0), Color32::WHITE, bd);
-    let sw = pos2(670.0, 440.0);
-    let r = ui.interact(Rect::from_min_size(sw, vec2(44.0, 26.0)), id.with("random"), Sense::click());
-    if r.clicked() {
-        st.random = !st.random;
+    // Random colour switch: like the original (list notification 0x8E -> 0x428360) it only
+    // shows for Breath, and changing the mode turns it on. Its click (control 0x99) applies
+    // straight to the selected breath keys here (the original waits for Apply).
+    if picked.is_some() {
+        st.random = true;
+        st.touched = true;
     }
-    let (name, bytes): (&str, &[u8]) = if st.random { ("sw_on", skin::skin!("img_switch_on.png")) } else { ("sw_off", skin::skin!("img_switch_off.png")) };
-    let tex = skin::sprite(ui.ctx(), &s.assets, name, bytes, 44, 0, (sw.x as i32, sw.y as i32), bd);
-    skin::paint(&p, &tex, sw);
-
+    let mut toggled = false;
+    if !st.touched || LIST_MODES[st.mode] == 7 {
+        gditext::text(&p, pos2(583.0, 455.0), Align2::LEFT_CENTER, &kb(260), theme::semibold(15.0), Color32::WHITE, bd);
+        let sw = pos2(670.0, 440.0);
+        let r = ui.interact(Rect::from_min_size(sw, vec2(44.0, 26.0)), id.with("random"), Sense::click());
+        if r.clicked() {
+            st.random = !st.random;
+            toggled = true;
+        }
+        let (name, bytes): (&str, &[u8]) = if st.random { ("sw_on", skin::skin!("img_switch_on.png")) } else { ("sw_off", skin::skin!("img_switch_off.png")) };
+        let tex = skin::sprite(ui.ctx(), &s.assets, name, bytes, 44, 0, (sw.x as i32, sw.y as i32), bd);
+        skin::paint(&p, &tex, sw);
+    }
     // Speed.
     gditext::text(&p, pos2(583.0, 614.0), Align2::LEFT_CENTER, &kb(263), theme::semibold(16.0), Color32::WHITE, bd);
     slider::show(ui, s, id.with("speed"), 584.0, 634.0, 286.0, 270.0, 0.0, 15.0, &mut st.speed, bd);
     gditext::text(&p, pos2(727.0, 654.0), Align2::CENTER_CENTER, &format!("{}", st.speed as i32), theme::semibold(16.0), Color32::WHITE, bd);
 
-    update_effects(ui, &mut st, picked);
+    update_effects(ui, &mut st, picked, toggled);
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
 }
 
 /// Feed this frame's edits into the effect state, advance it on the frame clock and queue the
 /// resulting `0x20` frame when it changed.
-fn update_effects(ui: &Ui, st: &mut State, picked: Option<usize>) {
+fn update_effects(ui: &Ui, st: &mut State, picked: Option<usize>, toggled: bool) {
     let list_mode = LIST_MODES[st.mode.min(LIST_MODES.len() - 1)];
     let c = &mut st.common;
     let painted = c.painted && !c.reset;
@@ -126,8 +138,21 @@ fn update_effects(ui: &Ui, st: &mut State, picked: Option<usize>) {
         }
     }
     st.synced = c.colors;
-    if let Some(i) = picked {
-        st.fx.set_mode(&c.sel, LIST_MODES[i], st.random);
+    // A mode click or Apply (control 0xB8 -> 0x429A40): the list mode and the switch state go to
+    // the selected keys.
+    if picked.is_some() || c.applied {
+        st.fx.set_mode(&c.sel, list_mode, st.random);
+    }
+    c.applied = false;
+    if toggled {
+        let breath: Vec<usize> = (0..KEY_COUNT).filter(|&k| c.sel[k] && st.fx.keys[k].mode == 7).collect();
+        for k in breath {
+            st.fx.keys[k].random = st.random;
+            // Back to the painted colour when random goes off.
+            if let (false, Some(rgb)) = (st.random, c.colors[k]) {
+                st.fx.keys[k].rgb = rgb;
+            }
+        }
     }
     st.fx.set_speed(st.speed.round().clamp(0.0, 15.0) as u8);
 
@@ -193,5 +218,31 @@ mod tests {
         std::thread::sleep(FRAME * 2);
         frame(&ctx, &mut shared, vec![]);
         assert_ne!(state(&ctx).common.shown.unwrap(), a, "spectrum advances on the frame clock");
+    }
+
+    #[test]
+    fn random_switch_only_shows_for_breath_and_recolours_breath_keys() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut shared = Shared::new(&ctx, false);
+        frame(&ctx, &mut shared, vec![]);
+        click(&ctx, &mut shared, pos2(409.0, 105.0));
+        // Spectrum: switch hidden, clicking its spot does nothing.
+        click(&ctx, &mut shared, pos2(150.0, 390.0 + 5.0 * 30.0 + 15.0));
+        assert!(state(&ctx).random);
+        click(&ctx, &mut shared, pos2(690.0, 452.0));
+        assert!(state(&ctx).random);
+        // Breath (row 4): switch on, keys take the column colours.
+        click(&ctx, &mut shared, pos2(150.0, 390.0 + 4.0 * 30.0 + 15.0));
+        std::thread::sleep(FRAME * 2);
+        frame(&ctx, &mut shared, vec![]);
+        let st = state(&ctx);
+        assert!(st.fx.keys.iter().all(|k| k.mode == 7 && k.random));
+        let esc = st.fx.keys[0].rgb;
+        assert_eq!(esc, [0, 190, 94]);
+        // Switch off: the flag goes off on the selected breath keys.
+        click(&ctx, &mut shared, pos2(690.0, 452.0));
+        let st = state(&ctx);
+        assert!(!st.random && st.fx.keys.iter().all(|k| !k.random));
     }
 }

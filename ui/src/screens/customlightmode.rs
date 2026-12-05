@@ -34,6 +34,8 @@ pub(crate) struct Common {
     pub(crate) painted: bool,
     /// Set by the Reset button (cleared by screen 07).
     pub(crate) reset: bool,
+    /// Set by the Apply button (cleared by screen 07).
+    pub(crate) applied: bool,
     profiles: Vec<String>,
     cur: Option<usize>,
     rename: Option<String>,
@@ -53,6 +55,7 @@ impl Common {
             shown: None,
             painted: false,
             reset: false,
+            applied: false,
             profiles: Vec::new(),
             cur: None,
             rename: None,
@@ -369,6 +372,7 @@ pub(crate) fn editor(ui: &mut Ui, s: &mut Shared, id: Id, st: &mut Common, butto
                 st.save_current();
                 device_hook_perkey::submit(&st.request(Action::Reset));
             } else {
+                st.applied = true;
                 st.save_current();
                 device_hook_perkey::submit(&st.request(Action::Apply));
             }
