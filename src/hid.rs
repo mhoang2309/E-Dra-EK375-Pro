@@ -1,4 +1,4 @@
-﻿//! Real HID transport.
+//! Real HID transport.
 //!
 //! The EK375 Pro exposes its channels on *separate* HID interfaces
 //! (measured on hardware, see SPEC.md section 7):
@@ -480,6 +480,21 @@ impl Transport for HidTransport {
             .as_ref()
             .ok_or_else(|| TransportError::Io("output channel (0xFF68) not open".into()))?;
         dev.write(report)
+    }
+
+    fn write_output_acked(&mut self, report: &[u8; 4097], timeout_ms: u32) -> Result<(), TransportError> {
+        let dev = self
+            .output
+            .as_ref()
+            .ok_or_else(|| TransportError::Io("output channel (0xFF68) not open".into()))?;
+        dev.write(report)?;
+        // One input report (65 bytes on this interface) or the timeout, like `0x4588B0`.
+        let mut ack = [0u8; 65];
+        let n = dev.read_timeout(&mut ack, timeout_ms as i32)?;
+        if trace_on() {
+            eprintln!("output chunk ack: {}", if n == 0 { "timeout".to_string() } else { format!("{:02X?}", &ack[..n.min(8)]) });
+        }
+        Ok(())
     }
 
     fn read_input(&mut self) -> Result<[u8; 4], TransportError> {

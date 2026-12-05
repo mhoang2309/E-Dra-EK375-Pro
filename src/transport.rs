@@ -41,6 +41,14 @@ pub trait Transport {
         self.write_feature(report)
     }
     fn write_output(&mut self, report: &[u8; 4097]) -> Result<(), TransportError>;
+
+    /// Output report followed by the original's acknowledgement wait (`0x4571F0` -> `0x4588B0`:
+    /// overlapped `ReadFile` of one input report on the same handle, `WaitForSingleObject`
+    /// up to `timeout_ms`; a timeout is not an error). Defaults to [`Transport::write_output`].
+    fn write_output_acked(&mut self, report: &[u8; 4097], timeout_ms: u32) -> Result<(), TransportError> {
+        let _ = timeout_ms;
+        self.write_output(report)
+    }
     fn read_input(&mut self) -> Result<[u8; 4], TransportError>;
 
     fn feature_read(

@@ -45,9 +45,10 @@ const VARIANT: u8 = 9;
 /// Dry-run default (no write reaches the keyboard). The coordinator flips this to `false` after
 /// the first supervised real test. `EK375_DRY_RUN=0|1` overrides it at run time.
 pub const DRY_RUN_DEFAULT: bool = true;
-/// `0x72` stays in dry-run even when [`DRY_RUN_DEFAULT`] is off: the delay unit (2 ms) is inferred
-/// and the MI_02 output path has not been exercised on hardware.
-pub const LCD_UPLOAD_REAL_SEND: bool = false;
+/// `0x72` is sent like the lighting commands (only `EK375_DRY_RUN=1` holds it back): the sequence
+/// follows `0x4237A0` including the per-chunk acknowledgement wait of `0x4571F0`. Still to be
+/// confirmed on hardware: the 2 ms delay unit.
+pub const LCD_UPLOAD_REAL_SEND: bool = true;
 /// `0x17` stays in dry-run even when [`DRY_RUN_DEFAULT`] is off: record bytes 5 (`KeyLayerButton`)
 /// and 6 (`sleep_light`) and the command flag `[this+0x818]` come from state the UI does not have.
 pub const SYSTEM_SETTINGS_REAL_SEND: bool = false;
@@ -86,7 +87,7 @@ pub enum DeviceCmd {
     SetEffect(EffectConfig),
     /// `0x23` (screen 06) / `0x20` (screen 07) per-key colour table, `ek375::perkey`.
     PerKey(ek375::perkey::Request),
-    /// `0x72` TFT boot-animation upload (screen 05), `ek375::lcd`. Always dry-run for now.
+    /// `0x72` TFT boot-animation upload (screen 05), `ek375::lcd`.
     LcdUpload(Arc<ek375::lcd::Upload>),
     /// `0x11` base + `0x27` Fn key map (screen 02), `ek375::keymap_table`.
     KeyMap(ek375::keymap_table::Request),
@@ -153,6 +154,7 @@ impl DeviceCmd {
     /// screen 09 switch still guards the risky ones (key map, macros).
     fn hardware_verified(&self) -> bool {
         matches!(self, DeviceCmd::SyncTime(_) | DeviceCmd::SetEffect(_) | DeviceCmd::PerKey(_))
+            || (LCD_UPLOAD_REAL_SEND && matches!(self, DeviceCmd::LcdUpload(_)))
     }
 
     /// Effective dry-run for this command.
@@ -290,7 +292,7 @@ impl Live {
         });
         let _ = SERVICE.set(live.clone());
         if live.dry_run.load(Ordering::Relaxed) {
-            eprintln!("device: DRY-RUN on for key map / macros / settings / LCD upload (EK375_DRY_RUN=0 to send); lighting and time sync are sent");
+            eprintln!("device: DRY-RUN on for key map / macros / settings (EK375_DRY_RUN=0 to send); lighting, time sync and LCD upload are sent");
         }
         let l = live.clone();
         std::thread::Builder::new().name("ek375-device".into()).spawn(move || run(l, ctx, rx)).expect("spawn device thread");

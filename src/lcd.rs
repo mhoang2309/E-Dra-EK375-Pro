@@ -31,6 +31,9 @@ pub const FRAME_BYTES: usize = FRAME_W * FRAME_H * 2;
 pub const HEADER_LEN: usize = 0x100;
 pub const MAX_FRAMES: usize = 255;
 pub const CHUNK: usize = 4096;
+/// After each chunk the original waits up to 300 ms for one input report on the same handle
+/// (`0x4588B0`: `ReadFile` + `WaitForSingleObject(0x12C)`), i.e. the keyboard paces the upload.
+pub const CHUNK_ACK_TIMEOUT_MS: u32 = 300;
 /// UI delay limits in ms (string 807).
 pub const DELAY_MIN_MS: u32 = 30;
 pub const DELAY_MAX_MS: u32 = 500;

@@ -1,6 +1,6 @@
 //! Hook of the LCD screen (05): queues the `0x72` boot-animation upload on the device service and
 //! exposes its progress (chunks sent / total) for the progress bar on the upload button.
-//! The service runs it in dry-run (forced, `live::LCD_UPLOAD_REAL_SEND`).
+//! The service sends it to the keyboard (`live::LCD_UPLOAD_REAL_SEND`; `EK375_DRY_RUN=1` holds it back).
 use ek375::lcd::Upload;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;

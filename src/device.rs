@@ -167,7 +167,7 @@ impl<T: Transport> Device<T> {
         pause();
         for i in 0..total {
             let report = output_report(crate::lcd::Upload::chunk(&stream, i))?;
-            self.transport.write_output(&report)?;
+            self.transport.write_output_acked(&report, crate::lcd::CHUNK_ACK_TIMEOUT_MS)?;
             progress(i + 1, total);
         }
         self.transport.write_feature(&up.commit_report())?;
@@ -328,6 +328,14 @@ impl<T: Transport> Transport for DryRunTransport<T> {
             return Ok(());
         }
         self.inner.write_output(report)
+    }
+
+    fn write_output_acked(&mut self, report: &[u8; 4097], timeout_ms: u32) -> Result<(), TransportError> {
+        if self.dry_run {
+            (self.log)("output", report);
+            return Ok(());
+        }
+        self.inner.write_output_acked(report, timeout_ms)
     }
 
     fn read_input(&mut self) -> Result<[u8; 4], TransportError> {
