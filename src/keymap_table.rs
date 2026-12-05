@@ -97,6 +97,11 @@ impl KeyMap {
         self.entries.iter().enumerate().filter(|(_, e)| **e != [0; 4]).map(|(i, e)| (i as u8, *e))
     }
 
+    /// True when any key plays a macro (entry type 6, SPEC 5.15).
+    pub fn uses_macros(&self) -> bool {
+        self.entries.iter().any(|e| e[0] == 6)
+    }
+
     /// The bytes the original sends for `layer` (`0x2B6` / `0x2AC`).
     pub fn to_bytes(&self, layer: Layer) -> Vec<u8> {
         let mut buf = [0u8; BUFFER_LEN];

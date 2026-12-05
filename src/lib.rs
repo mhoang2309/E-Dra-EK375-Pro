@@ -5,6 +5,7 @@ pub mod keymap;
 pub mod keymap_table;
 pub mod lcd;
 pub mod lighting;
+pub mod macros;
 pub mod music;
 pub mod perkey;
 pub mod protocol;

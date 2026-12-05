@@ -11,6 +11,7 @@ pub mod customlightmode;
 pub mod device_hook_keymap;
 pub mod device_hook_lcd;
 pub mod device_hook_lighting;
+pub mod device_hook_macro;
 pub mod device_hook_perkey;
 pub mod lcd;
 pub mod light;

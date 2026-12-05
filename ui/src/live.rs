@@ -84,6 +84,8 @@ pub enum DeviceCmd {
     LcdUpload(Arc<ek375::lcd::Upload>),
     /// `0x11` base + `0x27` Fn key map (screen 02), `ek375::keymap_table`.
     KeyMap(ek375::keymap_table::Request),
+    /// `0x19` + `0x15` macro table upload (screen 03 Save / screen 02 Apply), `ek375::macros`.
+    MacroUpload(Arc<ek375::macros::Upload>),
 }
 
 /// Minimum spacing of live `0x20` updates while painting (latest request wins in between).
@@ -114,6 +116,7 @@ impl DeviceCmd {
     pub fn name(&self) -> &'static str {
         match self {
             DeviceCmd::KeyMap(_) => "key map (0x11 + 0x27)",
+            DeviceCmd::MacroUpload(_) => "macro upload (0x19 + 0x15)",
             DeviceCmd::SyncTime(_) => "time sync (0x28)",
             DeviceCmd::SystemSettings(_) => "system settings (0x17)",
             DeviceCmd::LcdUpload(_) => "LCD animation upload (0x72)",
@@ -131,6 +134,8 @@ impl DeviceCmd {
             DeviceCmd::SyncTime(_) | DeviceCmd::SetEffect(_) | DeviceCmd::PerKey(_) => false,
             // A broken keymap can stop typing: never leaves dry-run unless the global switch is off.
             DeviceCmd::KeyMap(_) => false,
+            // Same rule as the key map: only the global dry-run switch decides.
+            DeviceCmd::MacroUpload(_) => false,
             DeviceCmd::SystemSettings(_) => !SYSTEM_SETTINGS_REAL_SEND,
             DeviceCmd::LcdUpload(_) => !LCD_UPLOAD_REAL_SEND,
         }
@@ -152,6 +157,14 @@ impl DeviceCmd {
                 for report in r.reports() {
                     ek375::transport::Transport::write_feature(dev.transport_mut(), &report)?;
                     std::thread::sleep(Duration::from_millis(ek375::keymap_table::DELAY_MS as u64));
+                }
+                Ok(())
+            }
+            DeviceCmd::MacroUpload(u) => {
+                let steps = u.steps().map_err(|_| DeviceError::InvalidValue("macro table does not fit"))?;
+                for (report, pause) in steps {
+                    ek375::transport::Transport::write_feature(dev.transport_mut(), &report)?;
+                    std::thread::sleep(Duration::from_millis(pause as u64));
                 }
                 Ok(())
             }
@@ -674,6 +687,32 @@ mod tests {
         assert_eq!(b.len(), 10);
         assert_eq!(b[0], "dry-run feature: 00 04 20 00 00 00 00 00 00 08 (+55 zero bytes)");
         assert_eq!(b[9], "dry-run feature: 00 04 02 00 (+61 zero bytes)");
+    }
+
+    /// Macro `A` (down, up) in slot 0 through the dry-run path
+    /// (`cargo test macro_upload_dry_run -- --nocapture`): `04 19`, `04 15` n=8, 9 chunks, `04 02`.
+    #[test]
+    fn macro_upload_dry_run_log() {
+        use ek375::macros::{Event, Upload};
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l = lines.clone();
+        let mut dev = Device::new(DryRunTransport::new(Null, true, move |kind, b| {
+            l.lock().unwrap().push(format!("dry-run {kind}: {}", hex(b)));
+        }));
+        let up = Upload { slots: vec![Some(vec![Event::KeyDown(0x41), Event::KeyUp(0x41)])] };
+        let cmd = DeviceCmd::MacroUpload(Arc::new(up));
+        assert!(!cmd.forces_dry_run());
+        cmd.run(&mut dev).unwrap();
+        let a: Vec<String> = lines.lock().unwrap().drain(..).collect();
+        for s in &a {
+            println!("{s}");
+        }
+        assert_eq!(a.len(), 12);
+        assert_eq!(a[0], "dry-run feature: 00 04 19 00 (+61 zero bytes)");
+        assert_eq!(a[1], "dry-run feature: 00 04 15 00 00 00 00 00 00 08 (+55 zero bytes)");
+        assert_eq!(a[2], "dry-run feature: 00 90 01 00 (+61 zero bytes)");
+        assert!(a[9].trim_end().ends_with("AA 55"), "{}", a[9]);
+        assert_eq!(a[11], "dry-run feature: 00 04 02 00 (+61 zero bytes)");
     }
 
     #[test]

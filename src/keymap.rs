@@ -245,6 +245,22 @@ impl KeyAction {
         KeyAction::Raw([0x03, lo, hi, 0])
     }
 
+    /// Macro playback (record type 3, `0x416B46..0x416BF4`): `[06, slot, mode, count]` with `mode`
+    /// 0 play once / 1 play `count` times (1..=255) / 2 until the key is pressed again
+    /// (`0x4119F6`, SPEC 5.15). `count` is 0 unless mode 1.
+    pub fn macro_play(slot: u8, mode: u8, count: u8) -> KeyAction {
+        let count = if mode == 1 { count.max(1) } else { 0 };
+        KeyAction::Macro { slot, b20: mode, b24: count }
+    }
+
+    /// `(slot, mode, count)` of a macro entry.
+    pub fn as_macro(entry: [u8; 4]) -> Option<(u8, u8, u8)> {
+        match KeyAction::decode(entry) {
+            KeyAction::Macro { slot, b20, b24 } => Some((slot, b20, b24)),
+            _ => None,
+        }
+    }
+
     /// Encodes the action as a 4-byte entry.
     ///
     /// Fails only when a keyboard, consumer or mouse subtype is not in the
@@ -401,6 +417,16 @@ mod tests {
                 [0x01, lo, hi, 0x00]
             );
         }
+    }
+
+    #[test]
+    fn macro_play_entries() {
+        assert_eq!(KeyAction::macro_play(3, 0, 9).encode().unwrap(), [6, 3, 0, 0]);
+        assert_eq!(KeyAction::macro_play(3, 1, 0).encode().unwrap(), [6, 3, 1, 1]);
+        assert_eq!(KeyAction::macro_play(0, 1, 255).encode().unwrap(), [6, 0, 1, 255]);
+        assert_eq!(KeyAction::macro_play(5, 2, 7).encode().unwrap(), [6, 5, 2, 0]);
+        assert_eq!(KeyAction::as_macro([6, 5, 2, 0]), Some((5, 2, 0)));
+        assert_eq!(KeyAction::as_macro([2, 0, 4, 0]), None);
     }
 
     #[test]

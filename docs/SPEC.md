@@ -746,3 +746,72 @@ Host-computed frames sent with `0x20` (same builder path as 5.6, `crate::perkey`
   other than the default, window types 2/3.
 * Rate: the original calls the frame at its 15 ms tick; the rebuild computes at 15 ms and queues `Action::Live`
   requests at most every 150 ms (`live.rs` coalesces/throttles; faster rate not verified for the real device).
+
+### 5.15 Macros: `0x19` / `0x15` upload (screen 03, `src/macros.rs`, `ui/src/screens/device_hook_macro.rs`)
+
+**Correction of 5.8:** `0x42F9A0` is not an LCD routine. It is the macro upload: it calls the macro list
+(`0x403A40`, `SELECT * FROM t_macro_data`) and the record loader (`0x403F20`,
+`SELECT * FROM t_macrorecord WHERE macro_id = ? ORDER BY record_index`), and its only caller is the
+macro-save handler `0x432DD0` (which stores the records with `0x403CC0` first). There is no other
+macro command: every caller of the feature write `0x456E40` (`0x416400 0x416F30 0x4237A0 0x427C40
+0x42D290 0x42D440 0x42D7C0 0x42D960 0x42F9A0 0x4357C0 0x436B20 0x437B20`) and of `0x4570D0` /
+`0x4571F0` is accounted for. `SendInput` (`0x447D00`/`0x447E90`) only types the "Send Text" action; macros are
+played by the keyboard from the uploaded table.
+
+Storage of the original: SQLite `t_macro_data(macro_id, play_times, delay_type, delay_time, name)` and
+`t_macrorecord(macro_id, type, record_index, desc, value)`. Record types (recorder `0x4300A0`,
+`0x430350..0x4303A4`): `1` delay (value ms), `2` key down, `3` key up (value = Windows VK), `4` mouse
+down, `5` mouse up (value 1 left, 2 middle, 3 right). Recorder: delay mode 1 = "record delay"
+(`GetTickCount` difference, clamped to `0x7918` = 31000 ms, none before the first event), mode 3 = fixed
+delay, otherwise none; recording stops when the table is full (strings 560..562).
+
+Table built in a `0xE00`-byte zeroed stack buffer (`sub esp, 0xEA4`, buffer `[ebp-0xE54]`):
+
+| Offset | Content |
+|---|---|
+| `0x000..0x190` | 100 index dwords, `slot*4`: macro offset as 16-bit LE + `00 00` (`0x42FB69`); `FF FF FF FF` for a macro without records (`0x42FE06`); unused slots 0 |
+| `offset` | `u16` LE event count (`0x42FDD5`), 6 zero bytes, then the events; next macro at `offset + 8 + 4*count` |
+| event (4 bytes) | `[lo, hi, code, flags]` (`0x42FC17..0x42FD4F`) |
+
+Events: key down `00 00 hid B0`, key up `00 00 hid 30` (`hid = 0x4598B0(VK)`, full table in `ek375::macros::vk_to_hid`,
+85 entries + ranges, checked against the vendor table), mouse down `00 00 btn 90`, mouse up `00 00 btn 10`
+(`btn` 1 left, 4 middle, 2 right: record value 1/2/3), delay `lo hi 00 50`. Between two non-delay events
+without a delay record the builder inserts `0A 00 00 50` (10 ms, `0x42FC47..0x42FC92`; never before the
+first event, never next to a recorded delay). The delay unit (ms) follows the recorder (`GetTickCount`
+difference) and the 10 default; the keyboard side is not observable.
+
+Tail: `used` = end of the last macro (at least `0x190`); `n = ceil(used / 64) + 1` (`0x42FEC2..0x42FEE2`);
+`AA 55` at `n*64 - 2` (`mov word [ebp+edi-0xE56], 0x55AA`, `0x42FF07`); `(n + 1) * 64` bytes are sent
+(`push edi+0x40`, `0x42FF2B`); an empty table is `n = 8`, 9 chunks. Limits used by the rebuild: 100
+macros (index table), `used <= 54*64 = 3456` (the original has no bound check on the event writes, only
+on the automatic delays against `0xE00`; the rebuild bounds `(n+1)*64` by the buffer). The original also
+skips the whole upload when `(count + 2*len)*4 - 0xA8C > 0` (`0x42F9FC`, both operands are UI objects not
+recovered); not reproduced.
+
+Sequence (no `0x18`, no `0xF0`): `04 19`; `04 15` with `data[8] = n`; `Sleep(0x1E)`; table in 64-byte
+chunks; `Sleep(0x1E)`; `04 02`. Dry-run of macro `A` (down, up) in slot 0, `cargo test macro_upload_dry_run`:
+
+```text
+dry-run feature: 00 04 19 00 (+61 zero bytes)
+dry-run feature: 00 04 15 00 00 00 00 00 00 08 (+55 zero bytes)
+dry-run feature: 00 90 01 00 (+61 zero bytes)                 ; index: slot 0 -> offset 0x190
+... zero chunks 1..5, chunk 6 (0-based): 03 00 | 6 zero | 00 00 04 B0 | 0A 00 00 50 | 00 00 04 30 at 0x190
+dry-run feature: 00 ... 00 AA 55                              ; chunk 7 (0-based), bytes 62..63 (offset 510)
+dry-run feature: 00 00 00 00 (+61 zero bytes)                 ; padding chunk 8
+dry-run feature: 00 04 02 00 (+61 zero bytes)
+```
+
+Key entry (record type 3, builder `0x416B46..0x416BF4`): `06 slot mode count`. `slot` = index of the
+macro in the list (the original resolves the stored macro id `record+0x1C` to the list position),
+`mode` = radio value (`0x4119F6`: 196 play once = 0, 197 play multiple times = 1, 198 stop when the key
+is pressed again = 2) and `count` = loop count `1..=255` read from the edit box (`0x411A5F`, clamped,
+empty = 1), 0 for the other modes. `ek375::keymap::KeyAction::macro_play`.
+
+Rebuild decisions: slots are stable (a deleted macro leaves a gap that is uploaded as `FF FF FF FF`,
+so `06 slot ..` entries of saved key profiles stay valid; the original compacts the list). Macros are
+JSON files `%APPDATA%\ek375\macros\<slot>_<name>.json` (`{"name","slot","delay","events":[[type,value]..]}`),
+import reads `import\`, export writes `export\`. Screen 03 Save stores the macro and queues the table
+(`DeviceCmd::MacroUpload`); screen 02 Apply queues it before `0x11`/`0x27` when any key plays a macro.
+All writes stay behind `EK375_DRY_RUN`. Not sent / UI-only: the per-macro `play_times`, `delay_type`
+and `delay_time` of `t_macro_data` (never uploaded by `0x42F9A0`; only the recorder uses them).
+Recording uses `GetAsyncKeyState` (window focused only), so key order inside one frame (~8 ms) is by VK.

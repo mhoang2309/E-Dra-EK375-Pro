@@ -8,6 +8,9 @@ use crate::assets::{state, Baked};
 use crate::strings::kb;
 use crate::theme::{self, LIST_ALPHA, PANEL_ALPHA};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui};
+use super::device_hook_macro::{self as hook, Recorder};
+use crate::widgets::radio_list;
+use ek375::macros::{DelayMode, Event, Macro};
 use std::cell::RefCell;
 
 const HEADER: Color32 = Color32::from_rgb(0x34, 0x34, 0x34);
@@ -135,18 +138,159 @@ fn radio(p: &Painter, c: Pos2, on: bool, enabled: bool) {
     }
 }
 
+/// Button that reports clicks; `enabled` only dims nothing (the reference look is kept) but
+/// suppresses the action.
+fn button_hit(ui: &mut Ui, r: Rect, key: &str, label: &str, fill: Color32, col: Color32, dx: f32) -> bool {
+    let resp = ui.interact(r, ui.id().with(("btn", key)), Sense::click());
+    button(&ui.painter().clone(), r, label, fill, col, dx);
+    resp.clicked()
+}
+
+const ROW_H: f32 = 26.0;
+const EVENT_ROWS: usize = 18;
+
+#[derive(Clone)]
+struct State {
+    macros: Vec<Macro>,
+    loaded: bool,
+    sel: Option<usize>,
+    ev: Option<usize>,
+    /// Delay radios: 0 record, 1 none, 2 fixed.
+    delay_mode: usize,
+    /// Mouse button radios of the insert panel (0 left, 1 middle, 2 right).
+    mbtn: usize,
+    rec: Option<Recorder>,
+    warned: bool,
+    msg: String,
+    rename: Option<String>,
+    top: usize,
+    dirty: bool,
+}
+
+impl State {
+    fn new() -> Self {
+        Self { macros: Vec::new(), loaded: false, sel: None, ev: None, delay_mode: 0, mbtn: 0, rec: None, warned: false, msg: String::new(), rename: None, top: 0, dirty: false }
+    }
+
+    fn cur(&mut self) -> Option<&mut Macro> {
+        let i = self.sel?;
+        self.macros.get_mut(i)
+    }
+
+    fn select(&mut self, i: Option<usize>, delay_text: &mut String) {
+        self.sel = i.filter(|&i| i < self.macros.len());
+        self.ev = None;
+        self.top = 0;
+        self.rec = None;
+        if let Some(m) = self.sel.and_then(|i| self.macros.get(i)) {
+            match m.delay {
+                DelayMode::Record => self.delay_mode = 0,
+                DelayMode::None => self.delay_mode = 1,
+                DelayMode::Fixed(ms) => {
+                    self.delay_mode = 2;
+                    *delay_text = ms.to_string();
+                }
+            }
+        }
+    }
+
+    fn reload(&mut self, select_slot: Option<u8>, delay_text: &mut String) {
+        self.macros = hook::list();
+        let i = select_slot.and_then(|s| self.macros.iter().position(|m| m.slot == s)).or(if self.macros.is_empty() { None } else { Some(0) });
+        self.select(i, delay_text);
+        self.dirty = false;
+    }
+
+    /// Delay mode as chosen by the radios (fixed value clamped to the recorder range).
+    fn delay(&self, text: &str) -> DelayMode {
+        match self.delay_mode {
+            0 => DelayMode::Record,
+            1 => DelayMode::None,
+            _ => DelayMode::Fixed(text.trim().parse::<u16>().unwrap_or(10).clamp(1, ek375::macros::MAX_RECORDED_DELAY_MS)),
+        }
+    }
+
+    fn insert_events(&mut self, after: bool, evs: Vec<Event>) {
+        let at = self.ev.map(|e| if after { e + 1 } else { e });
+        let Some(m) = self.cur() else { return };
+        let at = at.unwrap_or(m.events.len()).min(m.events.len());
+        for (k, e) in evs.into_iter().enumerate() {
+            m.events.insert(at + k, e);
+        }
+        self.dirty = true;
+    }
+}
+
 pub fn show(ui: &mut Ui, s: &mut Shared) {
+    let sid = ui.id().with("screen_macro_state");
+    let mut st: State = ui.ctx().data_mut(|d| d.get_temp::<State>(sid)).unwrap_or_else(State::new);
+    let mut delay_text: String = remembered(ui, "delay", "10".to_owned());
+    if !st.loaded {
+        st.loaded = true;
+        st.reload(None, &mut delay_text);
+    }
     let p = ui.painter().clone();
+
+    // Recording: poll the real keyboard (only while the window is focused).
+    if let Some(mut rec) = st.rec.take() {
+        let focused = ui.input(|i| i.focused);
+        let dm = st.delay(&delay_text);
+        let new = rec.poll(focused, dm);
+        let mut keep = true;
+        if !new.is_empty() {
+            let sel = st.sel;
+            let mut trial = st.macros.clone();
+            if let Some(m) = sel.and_then(|i| trial.get_mut(i)) {
+                m.events.extend(new.iter().copied());
+            }
+            let used = hook::used_bytes(&trial);
+            if used > ek375::macros::MAX_USED {
+                st.msg = kb(562);
+                keep = false;
+            } else {
+                if used * 10 > ek375::macros::MAX_USED * 9 && !st.warned {
+                    st.warned = true;
+                    st.msg = kb(561);
+                }
+                st.macros = trial;
+                st.dirty = true;
+                st.ev = None;
+                if let Some(m) = st.cur() {
+                    st.top = m.events.len().saturating_sub(EVENT_ROWS);
+                }
+            }
+        }
+        if keep {
+            st.rec = Some(rec);
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(8));
+        }
+    }
+    let have = st.sel.is_some();
 
     // Left list: header row (the body is the tinted list area).
     p.rect_filled(rect(71.0_f32, 60.0_f32, 219.0_f32, 30.0_f32), 0.0_f32, HEADER);
     text(&p, pos2(84.0_f32, 74.0_f32), Align2::LEFT_CENTER, &kb(500), theme::semibold(16.0_f32), Color32::WHITE, Backdrop::flat(HEADER));
     s.tint(&p, rect(71.0_f32, 90.0_f32, 219.0_f32, 629.0_f32), LIST_ALPHA);
+    let names: Vec<String> = st.macros.iter().map(|m| m.name.clone()).collect();
+    let mut idx = st.sel.unwrap_or(0);
+    if !names.is_empty() {
+        let lid = ui.id().with("macro_list");
+        if radio_list::list(ui, s, lid, pos2(71.0_f32, 90.0_f32), 219.0_f32, &names, &mut idx, Color32::from_gray(0x5C)) {
+            st.select(Some(idx), &mut delay_text);
+        }
+        // Clicking the selected row again renames it.
+        if let Some(i) = st.sel {
+            let r = rect(71.0_f32, 90.0_f32 + i as f32 * radio_list::ROW_H, 219.0_f32, radio_list::ROW_H);
+            if ui.interact(r, lid.with(("again", i)), Sense::click()).double_clicked() {
+                st.rename = Some(names[i].clone());
+            }
+        }
+    }
 
     // Insert-event section.
     text(&p, pos2(353.0_f32, 134.0_f32), Align2::LEFT_CENTER, &kb(501), theme::semibold(16.0_f32), Color32::WHITE, Backdrop::Bkg);
     let ins_items = vec![kb(502), kb(503)];
-    dropdown(ui, rect(350.0_f32, 150.0_f32, 360.0_f32, 30.0_f32), "ins", &ins_items, DROP, TXT_BTN);
+    let after = dropdown(ui, rect(350.0_f32, 150.0_f32, 360.0_f32, 30.0_f32), "ins", &ins_items, DROP, TXT_BTN) == 1;
 
     // Event-type radios (selectable).
     let mut mode: usize = remembered(ui, "mode", 0);
@@ -163,7 +307,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         fit_text(&p, pos2(c.x + 20.0_f32, 200.0_f32), Align2::LEFT_CENTER, &kb(*label), 88.0_f32, 13.0_f32, TXT_ON, Backdrop::Bkg);
     }
 
-    // Macro text input.
+    // Macro text input: key name (keyboard), nothing (mouse) or milliseconds (delay).
     let p = ui.painter().clone();
     p.rect_filled(rect(350.0_f32, 215.0_f32, 300.0_f32, 29.0_f32), 0.0_f32, FIELD);
     let input_id = ui.id().with("input");
@@ -172,45 +316,169 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         rect(356.0_f32, 215.0_f32, 290.0_f32, 29.0_f32),
         egui::TextEdit::singleline(&mut input).frame(false).text_color(Color32::BLACK),
     );
-    ui.data_mut(|d| d.insert_temp(input_id, input));
+    ui.data_mut(|d| d.insert_temp(input_id, input.clone()));
+    if mode == 1 {
+        for (i, label) in [507, 508, 509].iter().enumerate() {
+            let c = pos2(358.0_f32, 300.0_f32 + 28.0_f32 * i as f32);
+            let hit = ui.interact(Rect::from_center_size(c, vec2(150.0_f32, 24.0_f32)), ui.id().with(("mbtn", i)), Sense::click());
+            if hit.clicked() {
+                st.mbtn = i;
+            }
+            let p = ui.painter().clone();
+            radio(&p, c, st.mbtn == i, true);
+            text(&p, pos2(c.x + 20.0_f32, c.y), Align2::LEFT_CENTER, &kb(*label), theme::semibold(14.0_f32), Color32::WHITE, Backdrop::Bkg);
+        }
+    }
 
+    if button_hit(ui, rect(352.0_f32, 252.0_f32, 96.0_f32, 26.0_f32), "insert", &kb(510), BTN_LIGHT, TXT_BTN, 0.0_f32) && have {
+        let evs = match mode {
+            0 => ek375::macros::vk_from_name(&input).map(|vk| vec![Event::KeyDown(vk), Event::KeyUp(vk)]),
+            1 => {
+                let b = st.mbtn as u8 + 1;
+                Some(vec![Event::MouseDown(b), Event::MouseUp(b)])
+            }
+            _ => input.trim().parse::<u16>().ok().filter(|&ms| ms >= 1).map(|ms| vec![Event::Delay(ms.min(ek375::macros::MAX_RECORDED_DELAY_MS))]),
+        };
+        match evs {
+            Some(e) => {
+                st.insert_events(after, e);
+                st.msg.clear();
+            }
+            None => st.msg = if mode == 0 { "?".to_owned() } else { kb(525) },
+        }
+    }
+
+    // Edit buttons: New, Delete, Copy / Import, Export.
+    if button_hit(ui, rect(352.0_f32, 422.0_f32, 86.0_f32, 26.0_f32), "new", &kb(511), BTN_DARK, Color32::WHITE, 0.0_f32) {
+        if let Some(slot) = hook::free_slot(&st.macros) {
+            let m = Macro::new(&hook::fresh_name(&st.macros), slot);
+            hook::save(&m);
+            st.reload(Some(slot), &mut delay_text);
+        }
+    }
+    if button_hit(ui, rect(452.0_f32, 422.0_f32, 86.0_f32, 26.0_f32), "delete", &kb(512), BTN_LIGHT, TXT_BTN, 1.0_f32) && have {
+        if let Some(m) = st.cur().map(|m| m.slot) {
+            hook::delete(m);
+            st.reload(None, &mut delay_text);
+            hook::submit(&st.macros);
+        }
+    }
+    if button_hit(ui, rect(552.0_f32, 422.0_f32, 86.0_f32, 26.0_f32), "copy", &kb(54), BTN_LIGHT, TXT_BTN, 0.0_f32) && have {
+        if let (Some(src), Some(slot)) = (st.cur().cloned(), hook::free_slot(&st.macros)) {
+            let mut c = src;
+            c.slot = slot;
+            c.name = format!("{} (copy)", c.name);
+            hook::save(&c);
+            st.reload(Some(slot), &mut delay_text);
+        }
+    }
+    if button_hit(ui, rect(352.0_f32, 457.0_f32, 86.0_f32, 26.0_f32), "import", &kb(50), BTN_DARK, Color32::WHITE, 0.0_f32) {
+        let added = hook::import_all();
+        let slot = added.last().map(|m| m.slot);
+        st.msg = format!("{}: {}", kb(50), added.len());
+        st.reload(slot, &mut delay_text);
+    }
+    if button_hit(ui, rect(452.0_f32, 457.0_f32, 86.0_f32, 26.0_f32), "export", &kb(53), BTN_LIGHT, TXT_BTN, 0.0_f32) && have {
+        if let Some(m) = st.cur().cloned() {
+            st.msg = hook::export(&m).display().to_string();
+        }
+    }
+
+    // Recording delay section: drawn disabled (as in the reference) until a macro is selected.
     let p = ui.painter().clone();
-    button(&p, rect(352.0_f32, 252.0_f32, 96.0_f32, 26.0_f32), &kb(510), BTN_LIGHT, TXT_BTN, 0.0_f32);
-
-    // Edit buttons.
-    button(&p, rect(352.0_f32, 422.0_f32, 86.0_f32, 26.0_f32), &kb(511), BTN_DARK, Color32::WHITE, 0.0_f32);
-    button(&p, rect(452.0_f32, 422.0_f32, 86.0_f32, 26.0_f32), &kb(512), BTN_LIGHT, TXT_BTN, 1.0_f32);
-    button(&p, rect(552.0_f32, 422.0_f32, 86.0_f32, 26.0_f32), &kb(54), BTN_LIGHT, TXT_BTN, 0.0_f32);
-    button(&p, rect(352.0_f32, 457.0_f32, 86.0_f32, 26.0_f32), &kb(50), BTN_DARK, Color32::WHITE, 0.0_f32);
-    button(&p, rect(452.0_f32, 457.0_f32, 86.0_f32, 26.0_f32), &kb(53), BTN_LIGHT, TXT_BTN, 0.0_f32);
-
-    // Recording delay section (drawn disabled, as in the reference).
     for (i, (label, y)) in [(517, 555.0_f32), (518, 590.0_f32), (519, 625.0_f32)].iter().enumerate() {
         let c = pos2(358.0_f32, *y);
-        radio(&p, c, i == 0, false);
-        fit_text(&p, pos2(379.0_f32, *y), Align2::LEFT_CENTER, &kb(*label), 70.0_f32, 16.0_f32, TXT_OFF, Backdrop::Bkg);
+        if have {
+            let hit = ui.interact(Rect::from_center_size(c, vec2(90.0_f32, 26.0_f32)), ui.id().with(("delay_mode", i)), Sense::click());
+            if hit.clicked() {
+                st.delay_mode = i;
+                let d = st.delay(&delay_text);
+                if let Some(m) = st.cur() {
+                    m.delay = d;
+                }
+                st.dirty = true;
+            }
+        }
+        radio(&p, c, i == st.delay_mode, have);
+        fit_text(&p, pos2(379.0_f32, *y), Align2::LEFT_CENTER, &kb(*label), 70.0_f32, 16.0_f32, if have { Color32::WHITE } else { TXT_OFF }, Backdrop::Bkg);
     }
     p.rect_stroke(rect(455.5_f32, 610.5_f32, 99.0_f32, 29.0_f32), 0.0_f32, Stroke::new(1.0_f32, Color32::from_gray(210)));
-    let delay_id = ui.id().with("delay");
-    let mut delay: String = ui.data(|d| d.get_temp::<String>(delay_id)).unwrap_or_else(|| "10".to_owned());
     ui.put(
         rect(460.0_f32, 610.0_f32, 92.0_f32, 30.0_f32),
-        egui::TextEdit::singleline(&mut delay).frame(false).text_color(Color32::BLACK),
+        egui::TextEdit::singleline(&mut delay_text).frame(false).text_color(Color32::BLACK),
     );
-    ui.data_mut(|d| d.insert_temp(delay_id, delay));
+    remember(ui, "delay", delay_text.clone());
     let p = ui.painter().clone();
     text(&p, pos2(563.0_f32, 624.0_f32), Align2::LEFT_CENTER, &kb(520), theme::semibold(16.0_f32), Color32::WHITE, Backdrop::Bkg);
 
-    button(&p, rect(352.0_f32, 662.0_f32, 156.0_f32, 26.0_f32), &kb(521), BTN_LIGHT, TXT_BTN, -1.0_f32);
+    // Record / stop recording.
+    let recording = st.rec.is_some();
+    let (rl, rf, rc) = if recording { (kb(522), BTN_DARK, Color32::WHITE) } else { (kb(521), BTN_LIGHT, TXT_BTN) };
+    if button_hit(ui, rect(352.0_f32, 662.0_f32, 156.0_f32, 26.0_f32), "record", &rl, rf, rc, -1.0_f32) && have && !s.frozen {
+        if recording {
+            st.rec = None;
+        } else {
+            let d = st.delay(&delay_text);
+            if let Some(m) = st.cur() {
+                m.delay = d;
+            }
+            st.rec = Some(Recorder::start());
+            st.warned = false;
+            st.msg.clear();
+        }
+    }
 
     // Right: recorded macro list.
+    let p = ui.painter().clone();
     text(&p, pos2(783.0_f32, 134.0_f32), Align2::LEFT_CENTER, &kb(523), theme::semibold(16.0_f32), Color32::WHITE, Backdrop::Bkg);
     s.tint(&p, rect(780.0_f32, 150.0_f32, 370.0_f32, 490.0_f32), PANEL_ALPHA);
-    button(&p, rect(1052.0_f32, 652.0_f32, 96.0_f32, 26.0_f32), &kb(524), BTN_LIGHT, TXT_BTN, 0.0_f32);
+    let list_rect = rect(780.0_f32, 150.0_f32, 370.0_f32, 490.0_f32);
+    let events: Vec<Event> = st.sel.and_then(|i| st.macros.get(i)).map(|m| m.events.clone()).unwrap_or_default();
+    if ui.rect_contains_pointer(list_rect) {
+        let dy = ui.input(|i| i.smooth_scroll_delta.y);
+        if dy != 0.0 {
+            let max = events.len().saturating_sub(EVENT_ROWS);
+            st.top = if dy > 0.0 { st.top.saturating_sub(1) } else { (st.top + 1).min(max) };
+        }
+    }
+    st.top = st.top.min(events.len().saturating_sub(EVENT_ROWS));
+    for (row, i) in (st.top..events.len()).take(EVENT_ROWS).enumerate() {
+        let r = rect(780.0_f32, 150.0_f32 + row as f32 * ROW_H, 370.0_f32, ROW_H);
+        let resp = ui.interact(r, ui.id().with(("event", i)), Sense::click());
+        if resp.clicked() {
+            st.ev = Some(i);
+        }
+        let sel = st.ev == Some(i);
+        if sel {
+            p.rect_filled(r, 0.0_f32, theme::ACCENT);
+        }
+        let bd = if sel { Backdrop::flat(theme::ACCENT) } else { Backdrop::Panel(PANEL_ALPHA) };
+        text(&p, pos2(r.min.x + 10.0_f32, r.center().y), Align2::LEFT_CENTER, &format!("{:>3}  {}", i + 1, hook::describe(&events[i])), theme::semibold(14.0_f32), Color32::WHITE, bd);
+    }
+    if have {
+        let used = hook::used_bytes(&st.macros);
+        let info = format!("{} / {} B", used, ek375::macros::MAX_USED);
+        text(&p, pos2(783.0_f32, 700.0_f32), Align2::LEFT_CENTER, &info, theme::semibold(13.0_f32), Color32::from_gray(0xB4), Backdrop::Bkg);
+    }
+    if !st.msg.is_empty() {
+        text(&p, pos2(352.0_f32, 705.0_f32), Align2::LEFT_CENTER, &st.msg, theme::semibold(13.0_f32), Color32::from_gray(0xB4), Backdrop::Bkg);
+    }
+
+    // Save: store the macro and queue the table of all saved macros (the original does both).
+    if button_hit(ui, rect(1052.0_f32, 652.0_f32, 96.0_f32, 26.0_f32), "save", &kb(524), BTN_LIGHT, TXT_BTN, 0.0_f32) && have {
+        st.rec = None;
+        if let Some(m) = st.cur().cloned() {
+            hook::save(&m);
+        }
+        let all = hook::list();
+        st.msg = if hook::submit(&all) { String::new() } else { kb(562) };
+        st.dirty = false;
+    }
 
     // Record-list icons (delete, up, down).
     let spots = [pos2(1048.0_f32, 120.0_f32), pos2(1079.0_f32, 120.0_f32), pos2(1109.0_f32, 120.0_f32)];
     let sources = [DEL_PNG, UP_PNG, DOWN_PNG];
+    let mut icon_click = None;
     ICONS.with(|cell| {
         let mut icons = cell.borrow_mut();
         if icons.is_empty() {
@@ -221,7 +489,65 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         }
         for (i, icon) in icons.iter().enumerate() {
             let hit = ui.interact(icon.rect, ui.id().with(("macro_icon", i)), Sense::click());
+            if hit.clicked() {
+                icon_click = Some(i);
+            }
             icon.paint(ui.painter(), if s.hovered(&hit) { state::HOVER } else { 3 });
         }
     });
+    if let (Some(i), Some(e)) = (icon_click, st.ev) {
+        if let Some(m) = st.cur() {
+            if e < m.events.len() {
+                match i {
+                    0 => {
+                        m.events.remove(e);
+                        st.ev = if m.events.is_empty() { None } else { Some(e.min(m.events.len() - 1)) };
+                    }
+                    1 if e > 0 => {
+                        m.events.swap(e, e - 1);
+                        st.ev = Some(e - 1);
+                    }
+                    2 if e + 1 < m.events.len() => {
+                        m.events.swap(e, e + 1);
+                        st.ev = Some(e + 1);
+                    }
+                    _ => {}
+                }
+                st.dirty = true;
+            }
+        }
+    }
+
+    rename_window(ui.ctx(), &mut st, &mut delay_text);
+    ui.ctx().data_mut(|d| d.insert_temp(sid, st));
+}
+
+fn rename_window(ctx: &egui::Context, st: &mut State, delay_text: &mut String) {
+    let Some(mut text) = st.rename.take() else { return };
+    let (mut ok, mut cancel) = (false, false);
+    egui::Window::new("rename_macro").title_bar(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let r = ui.text_edit_singleline(&mut text);
+        r.request_focus();
+        ui.horizontal(|ui| {
+            ok = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+            cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+    });
+    if ok {
+        let new = hook::clean(&text);
+        let taken = st.macros.iter().enumerate().any(|(i, m)| Some(i) != st.sel && m.name == new);
+        if text.trim().is_empty() {
+            st.msg = kb(530);
+        } else if !taken {
+            if let Some(m) = st.cur() {
+                m.name = new;
+                let m = m.clone();
+                hook::save(&m);
+                let slot = m.slot;
+                st.reload(Some(slot), delay_text);
+            }
+        }
+    } else if !cancel {
+        st.rename = Some(text);
+    }
 }

@@ -8,6 +8,7 @@
 //! unless `EK375_DRY_RUN=0`); Reset restores the default table of the layer. The Momentary /
 //! Toggle links are stored in the profile but UI-only (their wire encoding is not recovered).
 use super::device_hook_keymap as hook;
+use super::device_hook_macro as macro_hook;
 use super::Shared;
 use crate::gditext;
 use crate::strings::kb;
@@ -18,6 +19,7 @@ use crate::widgets::skin::{self, Backdrop};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, Ui};
 use ek375::keymap::{KeyAction, PHYSICAL_KEYS};
 use ek375::keymap_table::{self as kt, KeyMap, Profile};
+use ek375::macros::Macro;
 
 const DEFAULT_PROFILE: &str = "Kế hoạch cấu hình";
 
@@ -34,11 +36,17 @@ struct State {
     names: Vec<String>,
     rename: Option<String>,
     loaded: bool,
+    /// Macro assignment row (SPEC 5.15): saved macros, chosen macro, play mode 0..=2, loop count text.
+    macros: Vec<Macro>,
+    macros_fresh: bool,
+    macro_idx: usize,
+    macro_mode: u8,
+    macro_count: String,
 }
 
 impl State {
     fn new() -> Self {
-        Self { profile: 0, layer: 0, mode: 0, base: KeyMap::default(), fnl: KeyMap::default(), sel: None, dirty: false, names: Vec::new(), rename: None, loaded: false }
+        Self { profile: 0, layer: 0, mode: 0, base: KeyMap::default(), fnl: KeyMap::default(), sel: None, dirty: false, names: Vec::new(), rename: None, loaded: false, macros: Vec::new(), macros_fresh: false, macro_idx: 0, macro_mode: 0, macro_count: String::new() }
     }
     fn name(&self) -> String {
         self.names.get(self.profile).cloned().unwrap_or_else(|| DEFAULT_PROFILE.to_owned())
@@ -196,6 +204,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     if kbv.response.clicked() {
         if let Some(k) = kbv.response.interact_pointer_pos().and_then(|q| crate::widgets::key_colors::hit_key(kbv.to_image(q))) {
             st.sel = if PHYSICAL_KEYS[k].name == "fn" { None } else { Some(k) };
+            st.macros_fresh = false;
         }
     }
     if let Some(k) = st.sel {
@@ -287,6 +296,9 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         let e = st.map().get(PHYSICAL_KEYS[k].index);
         gditext::text(&p, pos2(349.0, 108.0), Align2::LEFT_CENTER, &describe(PHYSICAL_KEYS[k].name, e), theme::semibold(14.0), Color32::WHITE, Backdrop::Bkg);
     }
+    if st.sel.is_some() {
+        macro_row(ui, &mut st);
+    }
     if st.sel.is_some() || st.dirty {
         for (i, label) in [kb(360), kb(60)].iter().enumerate() {
             let r = Rect::from_min_size(pos2(349.0 + 108.0 * i as f32, 78.0), vec2(98.0, 26.0));
@@ -303,6 +315,10 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                     st.save();
                 } else {
                     st.save();
+                    // Key entries `06 slot mode count` need the macro table on the keyboard first.
+                    if st.base.uses_macros() || st.fnl.uses_macros() {
+                        macro_hook::submit(&macro_hook::list());
+                    }
                     hook::submit(&st.request());
                     st.dirty = false;
                 }
@@ -311,6 +327,51 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     }
     rename_window(ui.ctx(), &mut st);
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
+}
+
+/// Macro assignment of the selected key (shown once a key is selected): pick a saved macro, its
+/// play mode (play once / N times / until the key is pressed again) and assign it. The entry is
+/// `[06, slot, mode, count]` (SPEC 5.15); Apply uploads the macro table before the key maps.
+fn macro_row(ui: &mut Ui, st: &mut State) {
+    if !st.macros_fresh {
+        st.macros = macro_hook::list();
+        st.macros_fresh = true;
+        st.macro_idx = st.macro_idx.min(st.macros.len().saturating_sub(1));
+        let cur = st.sel.map(|k| st.map().get(PHYSICAL_KEYS[k].index)).and_then(KeyAction::as_macro);
+        if let Some((slot, mode, count)) = cur {
+            if let Some(i) = st.macros.iter().position(|m| m.slot == slot) {
+                st.macro_idx = i;
+            }
+            st.macro_mode = mode.min(2);
+            st.macro_count = if mode == 1 { count.to_string() } else { String::new() };
+        }
+    }
+    let y = 108.0;
+    let label = kb(122);
+    gditext::text(ui.painter(), pos2(560.0, y + 10.0), Align2::LEFT_CENTER, &label, theme::semibold(14.0), Color32::WHITE, Backdrop::Bkg);
+    let name = st.macros.get(st.macro_idx).map_or("-".to_owned(), |m| m.name.clone());
+    let n = st.macros.len();
+    let btn = |ui: &mut Ui, x: f32, w: f32, t: &str, tag: &str| ui.put(Rect::from_min_size(pos2(x, y), vec2(w, 20.0)), egui::Button::new(egui::RichText::new(t).size(12.0))).on_hover_text(tag).clicked();
+    if btn(ui, 700.0, 22.0, "<", "prev") && n > 0 {
+        st.macro_idx = (st.macro_idx + n - 1) % n;
+    }
+    ui.put(Rect::from_min_size(pos2(724.0, y), vec2(130.0, 20.0)), egui::Label::new(egui::RichText::new(name).size(12.0).color(Color32::WHITE)).truncate());
+    if btn(ui, 858.0, 22.0, ">", "next") && n > 0 {
+        st.macro_idx = (st.macro_idx + 1) % n;
+    }
+    let modes = [kb(196), kb(197), kb(198)];
+    if btn(ui, 886.0, 124.0, &modes[st.macro_mode.min(2) as usize], "play mode") {
+        st.macro_mode = (st.macro_mode + 1) % 3;
+    }
+    if st.macro_mode == 1 {
+        ui.put(Rect::from_min_size(pos2(1014.0, y), vec2(40.0, 20.0)), egui::TextEdit::singleline(&mut st.macro_count).hint_text("1-255"));
+    }
+    if btn(ui, 1060.0, 80.0, &kb(57), "assign macro") && n > 0 {
+        let slot = st.macros[st.macro_idx].slot;
+        let count = st.macro_count.trim().parse::<u32>().unwrap_or(1).clamp(1, 255) as u8;
+        st.macro_count = if st.macro_mode == 1 { count.to_string() } else { String::new() };
+        st.assign(KeyAction::macro_play(slot, st.macro_mode, count));
+    }
 }
 
 fn toolbar_action(st: &mut State, i: usize) {
