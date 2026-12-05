@@ -51,6 +51,8 @@ struct Doc {
     delays: Vec<u32>,
     tex: Vec<TextureHandle>,
     dirty: bool,
+    /// Edit history: (frame index, pixels before the edit), newest last.
+    undo: Vec<(usize, Vec<u8>)>,
 }
 
 impl Doc {
@@ -60,7 +62,25 @@ impl Doc {
             .enumerate()
             .map(|(i, f)| ctx.load_texture(format!("lcd_frame{i}"), ColorImage::from_rgba_unmultiplied([160, 96], f), TextureOptions::NEAREST))
             .collect();
-        Doc { rgba, delays, tex, dirty: false }
+        Doc { rgba, delays, tex, dirty: false, undo: Vec::new() }
+    }
+
+    /// Re-upload frame `i`'s texture after its pixels changed.
+    fn refresh(&mut self, i: usize) {
+        if let (Some(t), Some(f)) = (self.tex.get_mut(i), self.rgba.get(i)) {
+            t.set(ColorImage::from_rgba_unmultiplied([160, 96], f), TextureOptions::NEAREST);
+        }
+        self.dirty = true;
+    }
+
+    /// Remember frame `i` before an edit (undo keeps the last 50).
+    fn snapshot(&mut self, i: usize) {
+        if let Some(f) = self.rgba.get(i) {
+            self.undo.push((i, f.clone()));
+            if self.undo.len() > 50 {
+                self.undo.remove(0);
+            }
+        }
     }
 
     fn black(ctx: &egui::Context) -> Doc {
@@ -151,6 +171,53 @@ struct State {
     /// Status line (text, time it was set) and the time the upload finished.
     msg: Option<(String, f64)>,
     done_at: f64,
+    /// Canvas tool: 0 none, 1 brush, 2 eraser.
+    tool: u8,
+    /// Last painted point (frame pixels) of the stroke in progress.
+    last_pt: Option<egui::Pos2>,
+    /// Font size box text.
+    font_buf: String,
+}
+
+/// Frame edits run after all widgets (like the file actions).
+#[derive(Clone, Copy, PartialEq)]
+enum Edit {
+    Text,
+    CopyPrev,
+    Undo,
+    Delete,
+}
+
+/// Colour picked on the right panel.
+fn current_rgb(st: &State) -> [u8; 3] {
+    if let Some(c) = st.custom {
+        return c;
+    }
+    let hc = hsv_to_rgb(st.hue, 1.0, 1.0);
+    let dark = hc.map(|v| (v as f32 * SV_DARK) as u8);
+    let ramp = |a: [u8; 3], b: [u8; 3], t: f32| [0, 1, 2].map(|k| (a[k] as f32 + (b[k] as f32 - a[k] as f32) * t).round() as u8);
+    if st.pos <= SV_MID {
+        ramp([255; 3], hc, st.pos / SV_MID)
+    } else {
+        ramp(hc, dark, (st.pos - SV_MID) / (1.0 - SV_MID))
+    }
+}
+
+/// Round pen of `pen` px from `a` to `b` (frame pixels) on a 160 x 96 RGBA frame.
+fn paint_line(f: &mut [u8], a: egui::Pos2, b: egui::Pos2, c: [u8; 3], pen: f32) {
+    let steps = (a.distance(b).ceil() as usize).max(1);
+    for s in 0..=steps {
+        let q = a + (b - a) * (s as f32 / steps as f32);
+        let r = pen / 2.0;
+        for y in (q.y - r).floor() as i32..=(q.y + r).ceil() as i32 {
+            for x in (q.x - r).floor() as i32..=(q.x + r).ceil() as i32 {
+                if (0..160).contains(&x) && (0..96).contains(&y) && egui::pos2(x as f32 + 0.5, y as f32 + 0.5).distance(q) <= r.max(0.71) {
+                    let i = (y as usize * 160 + x as usize) * 4;
+                    f[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+                }
+            }
+        }
+    }
 }
 
 /// Position of a GIF player: current frame and the time (seconds) it is due to advance.
@@ -302,7 +369,11 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         edit_delay: None,
         msg: None,
         done_at: 0.0,
+        tool: 0,
+        last_pt: None,
+        font_buf: "16".into(),
     });
+    let mut edit: Option<Edit> = None;
     let p = ui.painter().clone();
     let white = Color32::WHITE;
     let nframes = tex.frames.len();
@@ -393,6 +464,30 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     let ir = Rect::from_center_size(CANVAS.center(), vec2(160.0, 96.0));
     let ir = Rect::from_min_size(pos2(ir.min.x.round(), 258.0), ir.size());
     img(&p, shown, ir, None, white);
+    // Brush / eraser strokes on the edited frame ("Sửa đổi" tab).
+    if !s.frozen && !st.preview && st.tool != 0 {
+        let cr = ui.interact(ir, id.with("canvas_paint"), Sense::click_and_drag());
+        if cr.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        let down = cr.is_pointer_button_down_on() || cr.clicked();
+        if let Some(pt) = cr.interact_pointer_pos().filter(|_| down) {
+            let q = pos2(pt.x - ir.min.x, pt.y - ir.min.y);
+            let c = if st.tool == 2 { [0, 0, 0] } else { current_rgb(&st) };
+            let mut d = doc.lock().unwrap();
+            if st.last_pt.is_none() {
+                d.snapshot(shown_idx);
+            }
+            let a = st.last_pt.unwrap_or(q);
+            if let Some(f) = d.rgba.get_mut(shown_idx) {
+                paint_line(f, a, q, c, if st.tool == 2 { 6.0 } else { 2.0 });
+            }
+            d.refresh(shown_idx);
+            st.last_pt = Some(q);
+        } else {
+            st.last_pt = None;
+        }
+    }
     if st.preview {
         // Click the canvas to pause / resume; a play triangle marks the paused state.
         if ui.interact(CANVAS, id.with("canvas_play"), Sense::click()).clicked() {
@@ -499,6 +594,8 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     st.base = st.base.min(maxb);
     #[cfg(test)]
     SCROLL_PROBE.with(|p| p.set((st.base, maxb)));
+    #[cfg(test)]
+    DOC_PROBE.with(|p| *p.borrow_mut() = Some(doc.clone()));
     let thumb_x = if s.frozen || maxb == 0 { TRACK_X0 } else { TRACK_X0 + travel * st.base as f32 / maxb as f32 };
     p.line_segment([pos2(TRACK_X0, 662.5), pos2(TRACK_X1, 662.5)], Stroke::new(1.0_f32, Color32::from_gray(36)));
     p.rect_filled(Rect::from_min_size(pos2(thumb_x, 660.0), vec2(THUMB_W, 5.0)), 2.5, Color32::from_rgb(221, 198, 19));
@@ -515,23 +612,61 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
             .font(theme::regular(16.0))
             .vertical_align(egui::Align::Center),
     );
-    let _ = te;
+    // Enter (or the tick) writes the text onto the edited frame.
+    if te.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !s.frozen {
+        edit = Some(Edit::Text);
+    }
+    let tick = ui.interact(Rect::from_center_size(pos2(575.5, 697.5), vec2(22.0, 22.0)), id.with("text_ok"), Sense::click());
+    if tick.clicked() && !s.frozen {
+        edit = Some(Edit::Text);
+    }
     // tick icon (grey, thin)
     let c = pos2(575.5, 697.5);
     p.add(Shape::line(vec![c + vec2(-7.0, 0.0), c + vec2(-3.0, 4.0), c + vec2(6.0, -4.0)], Stroke::new(1.5_f32, Color32::from_gray(0x9A))));
     text(&p, pos2(602.0, 697.0), Align2::LEFT_CENTER, kb(860).trim_end_matches(':'), theme::semibold(16.0), white, Backdrop::Panel(BAR_ALPHA));
     let fs = Rect::from_min_max(pos2(661.0, 685.0), pos2(730.0, 710.0));
     p.rect_filled(fs, 0.0, Color32::from_gray(48));
-    text(&p, fs.center(), Align2::CENTER_CENTER, &st.font_size.to_string(), theme::semibold(16.0), Color32::from_gray(0x80), Backdrop::Flat([48; 3]));
+    if s.frozen {
+        text(&p, fs.center(), Align2::CENTER_CENTER, &st.font_size.to_string(), theme::semibold(16.0), Color32::from_gray(0x80), Backdrop::Flat([48; 3]));
+    } else {
+        // Font size of the text tool (8..=72), typed in place.
+        let font = theme::semibold(16.0);
+        let w = gditext::measure(&p, &st.font_buf, &font).x;
+        let r = gditext::edit(ui, fs, &mut st.font_buf, "", font, Color32::from_gray(0xC0), Color32::from_gray(0x80), Backdrop::Flat([48; 3]), vec2((fs.width() - w) / 2.0, -1.0));
+        if r.changed() {
+            st.font_buf.retain(|c| c.is_ascii_digit());
+            st.font_buf.truncate(2);
+            if let Ok(v) = st.font_buf.parse::<u32>() {
+                st.font_size = v.clamp(8, 72);
+            }
+        }
+        if r.lost_focus() {
+            st.font_buf = st.font_size.to_string();
+        }
+    }
+    // Edit tools: enabled on the "Sửa đổi" tab (the reference screenshot shows them greyed).
+    let editable = !s.frozen && !st.preview;
     for (i, cx) in [747.0, 777.0, 806.0, 836.0, 868.0, 898.0].iter().enumerate() {
         // Tooltips: 813 add text, 815 copy previous frame, 816 brush, 885 undo, 817 eraser, 818 delete frame.
         let tip_r = Rect::from_center_size(pos2(*cx, 697.5), vec2(26.0, 26.0));
-        let tip_resp = ui.interact(tip_r, id.with(("edit_icon", i)), Sense::hover());
+        let tip_resp = ui.interact(tip_r, id.with(("edit_icon", i)), Sense::click());
         crate::widgets::tip::show(ui, s, &tip_resp, &kb([813, 815, 816, 885, 817, 818][i]));
+        if editable && tip_resp.clicked() {
+            match i {
+                0 => edit = Some(Edit::Text),
+                1 => edit = Some(Edit::CopyPrev),
+                2 => st.tool = if st.tool == 1 { 0 } else { 1 },
+                3 => edit = Some(Edit::Undo),
+                4 => st.tool = if st.tool == 2 { 0 } else { 2 },
+                _ => edit = Some(Edit::Delete),
+            }
+        }
+        let active = (i == 2 && st.tool == 1) || (i == 4 && st.tool == 2);
+        let frame = if !editable { 3 } else if active { 2 } else if s.hovered(&tip_resp) { 1 } else { 0 };
         let t = &tex.edit_icons[i];
         let w = t.size()[0] as f32 / 4.0;
         let ir = Rect::from_center_size(pos2(*cx, 697.5), vec2(w, t.size()[1] as f32));
-        img(&p, t, ir, Some((3, 4)), white);
+        img(&p, t, ir, Some((frame, 4)), white);
     }
 
     // ---- Right: colour settings ---------------------------------------------------------
@@ -654,7 +789,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 Progress::Done(ok) => {
-                    label = if ok { "Đã gửi (thử)".to_string() } else { "Lỗi tải lên".to_string() };
+                    label = if ok { "Đã tải lên".to_string() } else { "Lỗi tải lên".to_string() };
                     if st.done_at == 0.0 {
                         st.done_at = now.max(0.001);
                     } else if now - st.done_at > 3.0 {
@@ -670,6 +805,61 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         let label = &label;
         let nudge = match label.as_str() { "Lưu GIF" => vec2(-1.0, 0.0), "Tải lên bàn phím" => vec2(0.0, 1.0), _ => vec2(0.0, 0.0) };
         text(&p, r.center() - vec2(0.0, 1.0) + nudge, Align2::CENTER_CENTER, label, theme::semibold(16.0), col, if *solid { Backdrop::Flat([0x47, 0x45, 0x3F]) } else { Backdrop::Panel(LIST_ALPHA) });
+    }
+
+    // ---- Frame edits ----------------------------------------------------------------------
+    if let Some(e) = edit {
+        let mut d = doc.lock().unwrap();
+        let n = st.selected.min(d.rgba.len().saturating_sub(1));
+        match e {
+            Edit::Text => {
+                let line = st.text.trim().to_owned();
+                if !line.is_empty() {
+                    // Centred on the frame, in the picked colour and size.
+                    let font = theme::regular(st.font_size as f32);
+                    let size = gditext::measure(&p, &line, &font);
+                    let c = current_rgb(&st);
+                    d.snapshot(n);
+                    let drawn = gditext::draw_into(&mut d.rgba[n], 160, 96, &line, &font, Color32::from_rgb(c[0], c[1], c[2]), ((160.0 - size.x) / 2.0).round(), ((96.0 - size.y) / 2.0).round());
+                    if drawn {
+                        d.refresh(n);
+                        st.text.clear();
+                    } else {
+                        d.undo.pop();
+                    }
+                }
+            }
+            Edit::CopyPrev => {
+                if n > 0 {
+                    d.snapshot(n);
+                    let prev = d.rgba[n - 1].clone();
+                    d.rgba[n] = prev;
+                    d.refresh(n);
+                }
+            }
+            Edit::Undo => {
+                if let Some((i, px)) = d.undo.pop() {
+                    if i < d.rgba.len() {
+                        d.rgba[i] = px;
+                        d.refresh(i);
+                    }
+                }
+            }
+            Edit::Delete => {
+                if d.rgba.len() > 1 {
+                    d.rgba.remove(n);
+                    d.delays.remove(n);
+                    d.tex.remove(n);
+                    // Indices shifted: the history no longer applies.
+                    d.undo.clear();
+                    d.dirty = true;
+                    st.selected = n.min(d.rgba.len() - 1);
+                    st.canvas = Playhead { cur: st.selected, next_at: 0.0 };
+                    st.thumb = Playhead::default();
+                    st.edit_delay = None;
+                }
+            }
+        }
     }
 
     // ---- Actions (file dialogs and uploads run here, after all widgets) ------------------------
@@ -763,6 +953,8 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 thread_local! {
     /// (filmstrip base, last possible base) of the latest frame, for the tests.
     static SCROLL_PROBE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// The edited document of the latest frame, for the tests.
+    static DOC_PROBE: std::cell::RefCell<Option<Arc<Mutex<Doc>>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -794,5 +986,45 @@ mod tests {
             assert!(maxb > 0, "test GIF has more frames than the strip shows");
             assert_eq!(b, maxb, "dragging to the track end shows the last frames");
         });
+    }
+
+    fn click(ctx: &egui::Context, shared: &mut Shared, at: Pos2) {
+        let b = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(ctx, shared, vec![Event::PointerMoved(at)]);
+        frame(ctx, shared, vec![b(true)]);
+        frame(ctx, shared, vec![b(false)]);
+    }
+
+    fn doc() -> Arc<Mutex<Doc>> {
+        DOC_PROBE.with(|p| p.borrow().clone()).unwrap()
+    }
+
+    #[test]
+    fn brush_paints_undo_restores_and_delete_removes_a_frame() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut shared = Shared::new(&ctx, false);
+        frame(&ctx, &mut shared, vec![]);
+        let before = doc().lock().unwrap().rgba[0].clone();
+        let count = doc().lock().unwrap().rgba.len();
+        // Brush on, then a click in the middle of the 160 x 96 frame (canvas at 533,258).
+        click(&ctx, &mut shared, pos2(806.0, 697.5));
+        click(&ctx, &mut shared, pos2(533.0 + 80.0, 258.0 + 48.0));
+        let px = |d: &Doc| d.rgba[0][(48 * 160 + 80) * 4..(48 * 160 + 80) * 4 + 3].to_vec();
+        assert_eq!(px(&doc().lock().unwrap()), vec![255, 255, 255], "white is the default colour");
+        // Undo.
+        click(&ctx, &mut shared, pos2(836.0, 697.5));
+        assert_eq!(doc().lock().unwrap().rgba[0], before);
+        // Delete the selected frame.
+        click(&ctx, &mut shared, pos2(898.0, 697.5));
+        assert_eq!(doc().lock().unwrap().rgba.len(), count - 1);
+    }
+
+    #[test]
+    fn text_is_drawn_into_a_frame() {
+        let mut f = vec![0u8; 160 * 96 * 4];
+        let ok = crate::gditext::draw_into(&mut f, 160, 96, "EK375", &crate::theme::regular(20.0), Color32::WHITE, 40.0, 30.0);
+        assert!(ok);
+        assert!(f.chunks(4).any(|p| p[0] > 200));
     }
 }

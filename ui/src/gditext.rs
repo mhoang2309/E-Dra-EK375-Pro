@@ -49,6 +49,13 @@ pub fn edit(ui: &mut eframe::egui::Ui, rect: Rect, buf: &mut String, hint: &str,
     }
     r
 }
+/// Draw `s` into an RGBA image (`w` x `h`, row-major) with its top-left pen origin at (`x`,`y`),
+/// anti-aliased (GDI+ on Windows). Returns false when nothing could be drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_into(rgba: &mut [u8], w: usize, h: usize, s: &str, font: &FontId, color: Color32, x: f32, y: f32) -> bool {
+    imp::draw_into(rgba, w, h, s, font, color, x, y)
+}
+
 /// Register the window background (the common backdrop of all patches).
 pub fn set_background(img: image::RgbaImage) {
     let _ = imp::BKG.set(img);
@@ -75,6 +82,10 @@ mod imp {
     }
     pub fn measure(painter: &Painter, s: &str, font: &FontId) -> Vec2 {
         painter.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE).size()
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_into(_rgba: &mut [u8], _w: usize, _h: usize, _s: &str, _f: &FontId, _c: Color32, _x: f32, _y: f32) -> bool {
+        false
     }
 }
 
@@ -361,6 +372,44 @@ mod imp {
 
     const PAD: i32 = 3;
 
+    /// GDI+ `TextRenderingHintAntiAlias` (grey anti-aliasing: right for pixels of an image).
+    const HINT_ANTIALIAS: i32 = 4;
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_into(rgba: &mut [u8], w: usize, h: usize, s: &str, f: &FontId, color: Color32, x: f32, y: f32) -> bool {
+        let Some(g) = gdi() else { return false };
+        if rgba.len() < w * h * 4 {
+            return false;
+        }
+        let mut buf: Vec<u32> = rgba.chunks_exact(4).take(w * h).map(|p| 0xFF000000 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let Some(font) = make_font(g, f) else { return false };
+            let mut bmp: H = std::ptr::null_mut();
+            if GdipCreateBitmapFromScan0(w as i32, h as i32, w as i32 * 4, FMT_ARGB, buf.as_mut_ptr() as *mut u8, &mut bmp) != 0 {
+                GdipDeleteFont(font);
+                return false;
+            }
+            let mut gr: H = std::ptr::null_mut();
+            GdipGetImageGraphicsContext(bmp, &mut gr);
+            GdipSetTextRenderingHint(gr, HINT_ANTIALIAS);
+            let mut brush: H = std::ptr::null_mut();
+            GdipCreateSolidFill(0xFF000000 | (color.r() as u32) << 16 | (color.g() as u32) << 8 | color.b() as u32, &mut brush);
+            let layout = RectF { x, y, w: 4000.0, h: 1000.0 };
+            GdipDrawString(gr, wide.as_ptr(), wide.len() as i32, font, &layout, g.fmt, brush);
+            GdipDeleteBrush(brush);
+            GdipDeleteGraphics(gr);
+            GdipDisposeImage(bmp);
+            GdipDeleteFont(font);
+        }
+        for (p, v) in rgba.chunks_exact_mut(4).zip(&buf) {
+            p[0] = (v >> 16) as u8;
+            p[1] = (v >> 8) as u8;
+            p[2] = *v as u8;
+            p[3] = 255;
+        }
+        true
+    }
     thread_local! { static CACHE: RefCell<HashMap<Key, TextureHandle>> = RefCell::new(HashMap::new()); }
 
     pub fn text(painter: &Painter, pos: Pos2, align: Align2, s: &str, font: FontId, color: Color32, bd: Backdrop) -> Rect {
