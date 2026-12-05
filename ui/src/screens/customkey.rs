@@ -1,5 +1,13 @@
 //! Custom Key screen "Tập tin cấu hình" (reference: docs/ref-screens/02_customkey.png):
 //! profile list, layer / mode switches, multimedia function row and the full key picker.
+//!
+//! Key remapping: click a key of the keyboard render to select it, then click a key of the picker
+//! (normal key, `[02, 00, HID, 00]`) or a function icon (consumer usage, `[03, lo, hi, 00]`) to
+//! assign it on the layer chosen with the "Lớp trên cùng" / "Lớp Fn" toggle. Apply sends both
+//! layer tables (`0x11` + `0x27`, `ek375::keymap_table`) through `device_hook_keymap` (dry-run
+//! unless `EK375_DRY_RUN=0`); Reset restores the default table of the layer. The Momentary /
+//! Toggle links are stored in the profile but UI-only (their wire encoding is not recovered).
+use super::device_hook_keymap as hook;
 use super::Shared;
 use crate::gditext;
 use crate::strings::kb;
@@ -7,13 +15,108 @@ use crate::theme::{self, ACCENT};
 use crate::widgets::keyboard;
 use crate::widgets::radio_list;
 use crate::widgets::skin::{self, Backdrop};
-use eframe::egui::{pos2, vec2, Align2, Color32, Id, Rect, Sense, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, Ui};
+use ek375::keymap::{KeyAction, PHYSICAL_KEYS};
+use ek375::keymap_table::{self as kt, KeyMap, Profile};
+
+const DEFAULT_PROFILE: &str = "Kế hoạch cấu hình";
 
 #[derive(Clone)]
 struct State {
     profile: usize,
     layer: usize,
     mode: usize,
+    base: KeyMap,
+    fnl: KeyMap,
+    /// Selected key (index into `PHYSICAL_KEYS`).
+    sel: Option<usize>,
+    dirty: bool,
+    names: Vec<String>,
+    rename: Option<String>,
+    loaded: bool,
+}
+
+impl State {
+    fn new() -> Self {
+        Self { profile: 0, layer: 0, mode: 0, base: KeyMap::default(), fnl: KeyMap::default(), sel: None, dirty: false, names: Vec::new(), rename: None, loaded: false }
+    }
+    fn name(&self) -> String {
+        self.names.get(self.profile).cloned().unwrap_or_else(|| DEFAULT_PROFILE.to_owned())
+    }
+    fn profile_data(&self) -> Profile {
+        Profile { name: self.name(), mode: self.mode as u8, base: self.base.clone(), fn_layer: self.fnl.clone() }
+    }
+    fn save(&mut self) {
+        let p = self.profile_data();
+        hook::save(&p);
+        if self.names.is_empty() {
+            self.names = hook::list();
+            self.profile = self.names.iter().position(|n| *n == hook::clean(&p.name)).unwrap_or(0);
+        }
+    }
+    fn map(&mut self) -> &mut KeyMap {
+        if self.layer == 0 { &mut self.base } else { &mut self.fnl }
+    }
+    fn load(&mut self, name: &str) {
+        if let Some(p) = hook::load(name) {
+            self.base = p.base;
+            self.fnl = p.fn_layer;
+            self.mode = (p.mode as usize).min(1);
+        }
+    }
+    fn reload_list(&mut self, select: Option<&str>) {
+        self.names = hook::list();
+        self.profile = select.and_then(|n| self.names.iter().position(|x| x == n)).unwrap_or(0).min(self.names.len().saturating_sub(1));
+    }
+    /// Assign `action` to the selected key; the Fn key itself can never be remapped.
+    fn assign(&mut self, action: KeyAction) {
+        let Some(k) = self.sel else { return };
+        let idx = PHYSICAL_KEYS[k].index;
+        if PHYSICAL_KEYS[k].name == "fn" || !self.map().set_action(idx, action) {
+            return;
+        }
+        self.dirty = true;
+        self.save();
+    }
+    fn request(&self) -> kt::Request {
+        kt::Request { base: self.base.clone(), fn_layer: self.fnl.clone() }
+    }
+}
+
+/// HID usage of every picker key, in the order of [`keys`] (`None` = key without a safe code:
+/// the ISO/JIS extras `K14 k42 K45 K56 K150 K151` and Fn).
+fn picker_codes() -> Vec<Option<u8>> {
+    let s = |v: &[u8]| v.iter().map(|&c| Some(c)).collect::<Vec<_>>();
+    let mut v = s(&[0x29, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48]);
+    v.extend(s(&[0x35, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2D, 0x2E]));
+    v.push(None);
+    v.extend(s(&[0x2A, 0x49, 0x4A, 0x4B, 0x53, 0x54, 0x55, 0x56]));
+    v.extend(s(&[0x2B, 0x14, 0x1A, 0x08, 0x15, 0x17, 0x1C, 0x18, 0x0C, 0x12, 0x13, 0x2F, 0x30, 0x31, 0x4C, 0x4D, 0x4E, 0x5F, 0x60, 0x61]));
+    v.extend(s(&[0x39, 0x04, 0x16, 0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F, 0x33, 0x34]));
+    v.push(None);
+    v.extend(s(&[0x28, 0x5C, 0x5D, 0x5E]));
+    v.push(Some(0xE1));
+    v.push(None);
+    v.extend(s(&[0x1D, 0x1B, 0x06, 0x19, 0x05, 0x11, 0x10, 0x36, 0x37, 0x38]));
+    v.push(None);
+    v.extend(s(&[0xE5, 0x52, 0x59, 0x5A, 0x5B]));
+    v.extend(s(&[0xE0, 0xE3, 0xE2]));
+    v.push(None);
+    v.push(Some(0x2C));
+    v.push(None);
+    v.extend(s(&[0xE6, 0xE7]));
+    v.push(None);
+    v.extend(s(&[0x65, 0xE4, 0x50, 0x51, 0x4F, 0x62, 0x63]));
+    v.extend(s(&[0x57, 0x58]));
+    v
+}
+
+fn describe(name: &str, e: [u8; 4]) -> String {
+    if e == [0; 4] {
+        format!("{name}: default")
+    } else {
+        format!("{name}: {:02X} {:02X} {:02X} {:02X}", e[0], e[1], e[2], e[3])
+    }
 }
 
 const ICON_DY: f32 = 5.0;
@@ -65,9 +168,12 @@ fn keys() -> Vec<Key> {
     v
 }
 
-fn key_box(ui: &mut Ui, s: &Shared, id: Id, fill: Rect) -> Color32 {
+fn key_box(ui: &mut Ui, s: &Shared, id: Id, fill: Rect, clicked: &mut Option<usize>, i: usize) -> Color32 {
     let outer = fill.expand(1.0);
     let resp = ui.interact(outer, id, Sense::click());
+    if resp.clicked() {
+        *clicked = Some(i);
+    }
     let color = if s.hovered(&resp) { KEY_HOVER } else { KEY_FILL };
     skin::boxed(ui.painter(), outer, color, KEY_EDGE, KEY_CORNER);
     color
@@ -75,16 +181,42 @@ fn key_box(ui: &mut Ui, s: &Shared, id: Id, fill: Rect) -> Color32 {
 
 pub fn show(ui: &mut Ui, s: &mut Shared) {
     let id = Id::new("screen_customkey");
-    let mut st: State = ui.ctx().data_mut(|d| d.get_temp::<State>(id)).unwrap_or(State { profile: 0, layer: 0, mode: 0 });
-    let _kbv = keyboard::show(ui, s);
+    let mut st: State = ui.ctx().data_mut(|d| d.get_temp::<State>(id)).unwrap_or_else(State::new);
+    if !st.loaded {
+        st.loaded = true;
+        st.reload_list(None);
+        if let Some(n) = st.names.first().cloned() {
+            st.load(&n);
+        }
+    }
+    let kbv = keyboard::show(ui, s);
     crate::widgets::key_colors::paint(ui, s, crate::widgets::key_colors::Legend::Grey(0x1E));
     let p = ui.painter().clone();
+    // Click a key of the render to select it.
+    if kbv.response.clicked() {
+        if let Some(k) = kbv.response.interact_pointer_pos().and_then(|q| crate::widgets::key_colors::hit_key(kbv.to_image(q))) {
+            st.sel = if PHYSICAL_KEYS[k].name == "fn" { None } else { Some(k) };
+        }
+    }
+    if let Some(k) = st.sel {
+        let r = kbv.rect_to_screen(crate::widgets::key_colors::key_rect(k)).expand(1.0);
+        p.rect_stroke(r, 3.0, Stroke::new(2.0_f32, Color32::WHITE));
+    }
 
     // Left: toolbar (on the chrome panel) and profile list body.
-    skin::profile_toolbar(ui, s, pos2(101.0, 70.0), Backdrop::Panel(51));
+    let tb = skin::profile_toolbar(ui, s, pos2(101.0, 70.0), Backdrop::Panel(51));
     s.tint(&p, Rect::from_min_max(pos2(71.0, 100.0), pos2(290.0, 719.0)), 91);
-    let items = vec!["Kế hoạch cấu hình".to_owned()];
-    radio_list::list(ui, s, id.with("profiles"), pos2(71.0, 100.0), 219.0, &items, &mut st.profile, Color32::from_gray(0x5C));
+    let items = if st.names.is_empty() { vec![DEFAULT_PROFILE.to_owned()] } else { st.names.clone() };
+    if radio_list::list(ui, s, id.with("profiles"), pos2(71.0, 100.0), 219.0, &items, &mut st.profile, Color32::from_gray(0x5C)) {
+        let n = st.name();
+        st.base = KeyMap::default();
+        st.fnl = KeyMap::default();
+        st.load(&n);
+        st.dirty = false;
+    }
+    if let Some(i) = tb {
+        toolbar_action(&mut st, i);
+    }
 
     // Layer switch.
     for (i, label) in [kb(95), kb(96)].iter().enumerate() {
@@ -105,6 +237,9 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         let resp = ui.interact(r, id.with(("mode", i)), Sense::click());
         if resp.clicked() {
             st.mode = i;
+            if !st.names.is_empty() || st.dirty {
+                st.save();
+            }
         }
         let col = if st.mode == i { Color32::WHITE } else { ACCENT };
         gditext::text(&p, pos2(*x, 94.0 + dy), Align2::LEFT_CENTER, label, theme::extrabold(16.0), col, Backdrop::Bkg);
@@ -126,15 +261,137 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
             skin::sprite(ui.ctx(), &s.assets, &format!("fn_{name}"), bytes, 20, 0, (tl.x as i32, tl.y as i32), bg)
         };
         skin::paint(&p, &tex, tl);
+        if resp.clicked() {
+            st.assign(KeyAction::consumer_usage(kt::ICON_USAGES[i]));
+        }
     }
 
     // Key picker.
+    let codes = picker_codes();
+    let mut clicked_key = None;
     for (i, (label, x, y, w, h)) in keys().into_iter().enumerate() {
         let fill = Rect::from_min_size(pos2(x, y), vec2(w, h));
-        let c = key_box(ui, s, id.with(("key", i)), fill);
+        let c = key_box(ui, s, id.with(("key", i)), fill, &mut clicked_key, i);
         let dx = if matches!(label, "Scroll" | "Back" | "PgUp" | "NumL" | "Page" | "Shift" | "Right") { 1.5 } else { 0.5 };
         gditext::text(&p, fill.center() - vec2(dx, 1.0), Align2::CENTER_CENTER, label, theme::semibold(9.0), Color32::WHITE, Backdrop::flat(c));
     }
+    if let Some(i) = clicked_key {
+        if let Some(Some(code)) = codes.get(i) {
+            st.assign(KeyAction::key(0, *code));
+        }
+    }
 
+    // Selected key + Apply / Reset (shown once a key is selected or something changed, so the
+    // untouched screen stays identical to the reference).
+    if let Some(k) = st.sel {
+        let e = st.map().get(PHYSICAL_KEYS[k].index);
+        gditext::text(&p, pos2(349.0, 108.0), Align2::LEFT_CENTER, &describe(PHYSICAL_KEYS[k].name, e), theme::semibold(14.0), Color32::WHITE, Backdrop::Bkg);
+    }
+    if st.sel.is_some() || st.dirty {
+        for (i, label) in [kb(360), kb(60)].iter().enumerate() {
+            let r = Rect::from_min_size(pos2(349.0 + 108.0 * i as f32, 78.0), vec2(98.0, 26.0));
+            let resp = ui.interact(r, id.with(("btn", i)), Sense::click());
+            let fill = if s.hovered(&resp) { Color32::from_gray(0xEE) } else { Color32::from_gray(0xDB) };
+            p.rect_filled(r, 3.0, Color32::from_gray(0x54));
+            p.rect_filled(r.shrink(1.0), 2.0, fill);
+            gditext::text(&p, r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, label, theme::semibold(16.0), Color32::from_gray(0x80), Backdrop::flat(fill));
+            if resp.clicked() {
+                if i == 0 {
+                    // Restore defaults: the table the original builds for an unconfigured layer.
+                    *st.map() = KeyMap::default();
+                    st.dirty = true;
+                    st.save();
+                } else {
+                    st.save();
+                    hook::submit(&st.request());
+                    st.dirty = false;
+                }
+            }
+        }
+    }
+    rename_window(ui.ctx(), &mut st);
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
+}
+
+fn toolbar_action(st: &mut State, i: usize) {
+    match i {
+        0 => {
+            let name = hook::fresh_name();
+            st.base = KeyMap::default();
+            st.fnl = KeyMap::default();
+            st.names = hook::list();
+            st.names.push(name.clone());
+            st.profile = st.names.len() - 1;
+            st.save();
+            st.reload_list(Some(&name));
+        }
+        1 => {
+            if !st.names.is_empty() {
+                hook::delete(&st.name());
+                st.reload_list(None);
+                st.base = KeyMap::default();
+                st.fnl = KeyMap::default();
+                if let Some(n) = st.names.first().cloned() {
+                    st.load(&n);
+                }
+            }
+        }
+        2 => {
+            if !st.names.is_empty() {
+                st.rename = Some(st.name());
+            }
+        }
+        3 => {
+            let added = hook::import_all();
+            st.reload_list(added.last().map(String::as_str));
+            if let Some(n) = added.last() {
+                st.load(n);
+            }
+        }
+        _ => {
+            let path = hook::export(&st.profile_data());
+            eprintln!("[keymap] exported to {}", path.display());
+        }
+    }
+}
+
+fn rename_window(ctx: &egui::Context, st: &mut State) {
+    let Some(mut text) = st.rename.take() else { return };
+    let (mut ok, mut cancel) = (false, false);
+    egui::Window::new("rename_keymap").title_bar(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        let r = ui.text_edit_singleline(&mut text);
+        r.request_focus();
+        ui.horizontal(|ui| {
+            ok = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+            cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+    });
+    if ok {
+        let old = st.name();
+        if let Some(new) = hook::rename(&old, &text) {
+            st.reload_list(Some(&new));
+        }
+    } else if !cancel {
+        st.rename = Some(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_codes_align_with_keys() {
+        assert_eq!(picker_codes().len(), keys().len());
+        let c = picker_codes();
+        let k = keys();
+        let at = |l: &str, n: usize| k.iter().enumerate().filter(|(_, x)| x.0 == l).nth(n).map(|(i, _)| c[i]).unwrap();
+        assert_eq!(at("Esc", 0), Some(0x29));
+        assert_eq!(at("Q", 0), Some(0x14));
+        assert_eq!(at("Space", 0), Some(0x2C));
+        assert_eq!(at("Fn", 0), None);
+        assert_eq!(at("Shift", 1), Some(0xE5));
+        assert_eq!(at("Enter", 1), Some(0x58));
+        assert_eq!(at("Left", 0), Some(0x50));
+    }
 }

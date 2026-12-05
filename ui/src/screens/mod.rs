@@ -1,4 +1,4 @@
-//! One module per screen of the original app. Each exposes
+﻿//! One module per screen of the original app. Each exposes
 //! `pub fn show(ui: &mut Ui, s: &mut Shared)` and paints its content in absolute
 //! design pixels (1200x720) on top of the shared chrome (see `chrome.rs`).
 //!
@@ -8,12 +8,15 @@
 pub mod customkey;
 pub mod customlight;
 pub mod customlightmode;
+pub mod device_hook_keymap;
+pub mod device_hook_lcd;
 pub mod device_hook_lighting;
 pub mod device_hook_perkey;
 pub mod lcd;
 pub mod light;
 pub mod macros;
 pub mod music;
+pub mod music_audio;
 pub mod profiles;
 pub mod settings;
 pub mod splash;

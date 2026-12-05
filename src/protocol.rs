@@ -96,6 +96,7 @@ pub fn output_report(payload: &[u8]) -> Result<[u8; OUTPUT_REPORT_LEN], Protocol
     Ok(report)
 }
 
+#[deprecated(note = "use ek375::keymap::KeyAction / ek375::keymap_table (matches the vendor builders 0x416400/0x416F30)")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyEntry(pub [u8; 4]);
 
@@ -280,6 +281,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn key_entries_match_recovered_layout() {
         assert_eq!(KeyEntry::keyboard(0x1001).0, [1, 1, 0x10, 0]);
         assert_eq!(KeyEntry::mouse(0x2B04).0, [2, 4, 0x2B, 0]);

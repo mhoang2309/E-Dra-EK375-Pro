@@ -141,6 +141,30 @@ impl<T: Transport> Device<T> {
         Ok(())
     }
 
+    /// `0x4237A0`: `04 18`, `04 72` header, `chunk_count` 4096-byte output reports (MI_02), `04 02`
+    /// (see `crate::lcd`). `progress(done, total)` runs after every chunk.
+    pub fn upload_lcd_animation(
+        &mut self,
+        up: &crate::lcd::Upload,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<(), DeviceError> {
+        let stream = up.stream().map_err(|_| DeviceError::InvalidValue("lcd animation frames"))?;
+        let total = up.chunk_count();
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(1));
+        self.transport.write_feature(&up.begin_report())?;
+        pause();
+        self.transport.write_feature(&up.header_report())?;
+        pause();
+        for i in 0..total {
+            let report = output_report(crate::lcd::Upload::chunk(&stream, i))?;
+            self.transport.write_output(&report)?;
+            progress(i + 1, total);
+        }
+        self.transport.write_feature(&up.commit_report())?;
+        pause();
+        Ok(())
+    }
+
     pub fn upload_custom_colors(&mut self, table: &[u8], variant: u8) -> Result<(), DeviceError> {
         if !matches!(variant, 3 | 9) {
             return Err(DeviceError::InvalidValue("variant must be 3 or 9"));
@@ -548,6 +572,36 @@ mod tests {
             device.read_key_colors(9),
             Err(DeviceError::InvalidLength { .. })
         ));
+    }
+
+    #[test]
+    fn lcd_animation_upload_sequence() {
+        use crate::lcd::{Frame, Upload, FRAME_BYTES};
+        let up = Upload {
+            view: 1,
+            frames: vec![
+                Frame { rgb565: vec![0x11; FRAME_BYTES], delay_ms: 100 },
+                Frame { rgb565: vec![0x22; FRAME_BYTES], delay_ms: 30 },
+            ],
+        };
+        let mut device = Device::new(MockTransport::default());
+        let mut calls = Vec::new();
+        device.upload_lcd_animation(&up, &mut |d, t| calls.push((d, t))).unwrap();
+        let t = device.transport();
+        assert_eq!(t.feature.len(), 3, "04 18, 04 72, 04 02");
+        assert_eq!(t.feature[0][1..4], [0x04, 0x18, 0]);
+        let mut hdr = [0u8; 65];
+        hdr[1] = 0x04;
+        hdr[2] = 0x72;
+        hdr[3] = 1;
+        hdr[9] = 16; // chunk count low (byte 8)
+        assert_eq!(t.feature[1], hdr);
+        assert_eq!(t.feature[2][1..4], [0x04, 0x02, 0]);
+        assert_eq!(t.output.len(), 16);
+        assert_eq!(t.output[0][..5], [0, 2, 50, 15, 0xFF]); // report id, count, delays
+        assert_eq!(t.output[0][1 + 0x100], 0x11);
+        assert_eq!(t.output[15].len(), 4097);
+        assert_eq!((calls.first(), calls.last()), (Some(&(1, 16)), Some(&(16, 16))));
     }
 
     #[test]

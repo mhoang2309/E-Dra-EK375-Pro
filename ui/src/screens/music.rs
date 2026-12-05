@@ -159,9 +159,9 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     gditext::text(&p, pos2(753.0_f32, 499.0_f32), Align2::LEFT_CENTER, kb(662), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
 
     let rhythm = vec![kb(688), kb(685), kb(686), kb(687)];
-    dropdown(ui, rect(350.0_f32, 510.0_f32, 360.0_f32, 30.0_f32), "rhythm", &rhythm);
+    let fore_sel = dropdown(ui, rect(350.0_f32, 510.0_f32, 360.0_f32, 30.0_f32), "rhythm", &rhythm);
     let background = vec![kb(670), kb(671), kb(672), kb(673)];
-    dropdown(ui, rect(750.0_f32, 510.0_f32, 360.0_f32, 30.0_f32), "background", &background);
+    let back_sel = dropdown(ui, rect(750.0_f32, 510.0_f32, 360.0_f32, 30.0_f32), "background", &background);
 
     // Amplitude (value 30) and backlight brightness (100 %).
     let p = ui.painter().clone();
@@ -181,4 +181,18 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         Color32::WHITE,
         gditext::panel(),
     );
-}
+
+    // Live rhythm lighting: capture + analysis + 0x20 streaming while this screen is visible
+    // (never in screenshot mode). String id -> mode as in `ek375::music::mode_for_string`.
+    if !s.frozen {
+        let fore_ids = [688u32, 685, 686, 687];
+        let settings = ek375::music::Settings {
+            fore_mode: ek375::music::mode_for_string(fore_ids[fore_sel.min(3)]),
+            back_mode: ek375::music::mode_for_string(670 + back_sel.min(3) as u32),
+            back_brightness: (bright * 100.0_f32).round() as i32,
+            amplitude: amp_value,
+        };
+        if let Some(cols) = super::music_audio::update(ui.ctx(), settings) {
+            crate::widgets::key_colors::paint_colors(ui, s, &cols);
+        }
+    }}

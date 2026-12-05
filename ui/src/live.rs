@@ -45,6 +45,9 @@ const VARIANT: u8 = 9;
 /// Dry-run default (no write reaches the keyboard). The coordinator flips this to `false` after
 /// the first supervised real test. `EK375_DRY_RUN=0|1` overrides it at run time.
 pub const DRY_RUN_DEFAULT: bool = true;
+/// `0x72` stays in dry-run even when [`DRY_RUN_DEFAULT`] is off: the delay unit (2 ms) is inferred
+/// and the MI_02 output path has not been exercised on hardware.
+pub const LCD_UPLOAD_REAL_SEND: bool = false;
 /// `0x17` stays in dry-run even when [`DRY_RUN_DEFAULT`] is off: record bytes 5 (`KeyLayerButton`)
 /// and 6 (`sleep_light`) and the command flag `[this+0x818]` come from state the UI does not have.
 pub const SYSTEM_SETTINGS_REAL_SEND: bool = false;
@@ -55,7 +58,10 @@ pub const LCD_VIEW_BYTE: u8 = 1;
 pub fn dry_run() -> bool {
     match std::env::var("EK375_DRY_RUN") {
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
-        Err(_) => DRY_RUN_DEFAULT,
+        Err(_) => match crate::prefs::send_real_commands() {
+            Some(real) => !real,
+            None => DRY_RUN_DEFAULT,
+        },
     }
 }
 
@@ -74,6 +80,10 @@ pub enum DeviceCmd {
     SetEffect(EffectConfig),
     /// `0x23` (screen 06) / `0x20` (screen 07) per-key colour table, `ek375::perkey`.
     PerKey(ek375::perkey::Request),
+    /// `0x72` TFT boot-animation upload (screen 05), `ek375::lcd`. Always dry-run for now.
+    LcdUpload(Arc<ek375::lcd::Upload>),
+    /// `0x11` base + `0x27` Fn key map (screen 02), `ek375::keymap_table`.
+    KeyMap(ek375::keymap_table::Request),
 }
 
 /// Minimum spacing of live `0x20` updates while painting (latest request wins in between).
@@ -103,8 +113,10 @@ fn coalesce(q: &mut VecDeque<(u64, DeviceCmd)>) {
 impl DeviceCmd {
     pub fn name(&self) -> &'static str {
         match self {
+            DeviceCmd::KeyMap(_) => "key map (0x11 + 0x27)",
             DeviceCmd::SyncTime(_) => "time sync (0x28)",
             DeviceCmd::SystemSettings(_) => "system settings (0x17)",
+            DeviceCmd::LcdUpload(_) => "LCD animation upload (0x72)",
             DeviceCmd::SetEffect(_) => "lighting effect (0x13)",
             DeviceCmd::PerKey(r) => match r.kind {
                 ek375::perkey::Kind::CustomTable => "custom light table (0x23)",
@@ -117,7 +129,10 @@ impl DeviceCmd {
     fn forces_dry_run(&self) -> bool {
         match self {
             DeviceCmd::SyncTime(_) | DeviceCmd::SetEffect(_) | DeviceCmd::PerKey(_) => false,
+            // A broken keymap can stop typing: never leaves dry-run unless the global switch is off.
+            DeviceCmd::KeyMap(_) => false,
             DeviceCmd::SystemSettings(_) => !SYSTEM_SETTINGS_REAL_SEND,
+            DeviceCmd::LcdUpload(_) => !LCD_UPLOAD_REAL_SEND,
         }
     }
 
@@ -126,7 +141,20 @@ impl DeviceCmd {
             DeviceCmd::SyncTime(t) => dev.sync_time(t.unwrap_or_else(local_time)),
             DeviceCmd::SystemSettings(s) => dev.apply_system_settings(s),
             DeviceCmd::SetEffect(c) => dev.set_effect(c),
+            DeviceCmd::LcdUpload(u) => {
+                crate::screens::device_hook_lcd::set_progress(0, u.chunk_count());
+                let r = dev.upload_lcd_animation(u, &mut crate::screens::device_hook_lcd::set_progress);
+                crate::screens::device_hook_lcd::finish(r.is_ok());
+                r
+            }
             DeviceCmd::PerKey(r) => dev.set_per_key(r),
+            DeviceCmd::KeyMap(r) => {
+                for report in r.reports() {
+                    ek375::transport::Transport::write_feature(dev.transport_mut(), &report)?;
+                    std::thread::sleep(Duration::from_millis(ek375::keymap_table::DELAY_MS as u64));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -200,7 +228,7 @@ pub struct Live {
     pub hz: AtomicU32,
     /// Successful reads so far.
     pub reads: AtomicU32,
-    dry_run: bool,
+    dry_run: AtomicBool,
     tx: Mutex<Sender<(u64, DeviceCmd)>>,
     next_id: AtomicU32,
     events: Mutex<VecDeque<DeviceEvent>>,
@@ -218,14 +246,14 @@ impl Live {
             connected: AtomicBool::new(false),
             hz: AtomicU32::new(hz.clamp(1, 16)),
             reads: AtomicU32::new(0),
-            dry_run: dry_run(),
+            dry_run: AtomicBool::new(dry_run()),
             tx: Mutex::new(tx),
             next_id: AtomicU32::new(1),
             events: Mutex::new(VecDeque::new()),
             last: Mutex::new(None),
         });
         let _ = SERVICE.set(live.clone());
-        if live.dry_run {
+        if live.dry_run.load(Ordering::Relaxed) {
             eprintln!("device: DRY-RUN on, no write reaches the keyboard (EK375_DRY_RUN=0 to send)");
         }
         let l = live.clone();
@@ -265,7 +293,16 @@ pub fn take_events() -> Vec<DeviceEvent> {
 /// Connection flag and the most recent command result; `None` when the service is not running.
 pub fn status() -> Option<Status> {
     let l = SERVICE.get()?;
-    Some(Status { connected: l.connected.load(Ordering::Relaxed), dry_run: l.dry_run, last: l.last.lock().unwrap().clone() })
+    Some(Status { connected: l.connected.load(Ordering::Relaxed), dry_run: l.dry_run.load(Ordering::Relaxed), last: l.last.lock().unwrap().clone() })
+}
+
+/// Screen 09 switch: `on` = dry-run (nothing reaches the keyboard), `false` = real writes.
+/// Applies to the next command; a no-op when the device service is not running.
+pub fn set_dry_run(on: bool) {
+    if let Some(l) = SERVICE.get() {
+        l.dry_run.store(on, Ordering::Relaxed);
+        eprintln!("device: dry-run {}", if on { "on, no write reaches the keyboard" } else { "OFF, real writes enabled" });
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -331,6 +368,11 @@ pub fn local_time() -> TimeFields {
 
 fn hex(bytes: &[u8]) -> String {
     // Trailing zeros are elided to keep the log readable; the report is always 65 bytes.
+    if bytes.len() > 100 {
+        // 4097-byte output chunks (0x72): first 24 bytes + length only.
+        let head: String = bytes[..24].iter().map(|b| format!("{b:02X} ")).collect();
+        return format!("{head}(.. {} bytes total)", bytes.len());
+    }
     let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1).max(4);
     let mut s: String = bytes[..end.min(bytes.len())].iter().map(|b| format!("{b:02X} ")).collect();
     if end < bytes.len() {
@@ -341,10 +383,10 @@ fn hex(bytes: &[u8]) -> String {
 
 fn run_command(live: &Live, ctx: &egui::Context, dev: &mut Link, id: u64, cmd: &DeviceCmd) -> bool {
     let name = cmd.name();
-    let dry = live.dry_run || cmd.forces_dry_run();
+    let dry = live.dry_run.load(Ordering::Relaxed) || cmd.forces_dry_run();
     dev.transport_mut().set_dry_run(dry);
     let res = cmd.run(dev);
-    dev.transport_mut().set_dry_run(live.dry_run);
+    dev.transport_mut().set_dry_run(live.dry_run.load(Ordering::Relaxed));
     let result = match res {
         Ok(()) => Ok(if dry { "dry-run" } else { "sent" }),
         Err(e) => Err(e.to_string()),
@@ -385,7 +427,7 @@ fn run(live: Arc<Live>, ctx: egui::Context, rx: Receiver<(u64, DeviceCmd)>) {
                 Ok(t) if t.has_feature() => {
                     eprintln!("device: connected to cable keyboard");
                     let label = |kind: &str, b: &[u8]| eprintln!("dry-run {kind}: {}", hex(b));
-                    dev = Some(Device::new(DryRunTransport::new(t, live.dry_run, label)));
+                    dev = Some(Device::new(DryRunTransport::new(t, live.dry_run.load(Ordering::Relaxed), label)));
                     live.connected.store(true, Ordering::Relaxed);
                     // The original syncs the clock once after connecting.
                     pending.push_back((auto_id, DeviceCmd::SyncTime(None)));
@@ -411,7 +453,7 @@ fn run(live: Arc<Live>, ctx: egui::Context, rx: Receiver<(u64, DeviceCmd)>) {
             if matches!(cmd, DeviceCmd::PerKey(_)) {
                 last_perkey = Some(Instant::now());
             }
-            if live.dry_run || cmd.forces_dry_run() {
+            if live.dry_run.load(Ordering::Relaxed) || cmd.forces_dry_run() {
                 eprintln!("dry-run {}: report sequence follows", cmd.name());
             }
             let failed = run_command(&live, &ctx, dev.as_mut().unwrap(), id, &cmd);

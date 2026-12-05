@@ -1,8 +1,11 @@
-pub mod device;
+﻿pub mod device;
 #[cfg(feature = "hid")]
 pub mod hid;
 pub mod keymap;
+pub mod keymap_table;
+pub mod lcd;
 pub mod lighting;
+pub mod music;
 pub mod perkey;
 pub mod protocol;
 pub mod transport;

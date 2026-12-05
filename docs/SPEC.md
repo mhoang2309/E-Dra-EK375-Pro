@@ -642,3 +642,107 @@ unchanged, so byte 0 must be the report ID (`0x00`).
 | `0x458A20` | DeviceIoControl wrapper |
 | `0x449460` | 4-byte input read worker |
 | `0x448C10` | Input read thread |
+
+### 5.12 `0x11` / `0x27` key maps, layout and encoding (resolves open question 1)
+
+Rust: `ek375::keymap_table` (tables, sequence, profiles), `ek375::keymap::KeyAction` (entries),
+UI `ui/src/screens/customkey.rs`, hook `device_hook_keymap.rs`, `DeviceCmd::KeyMap`.
+
+Builders `0x416400` (record to entry conversion; send loop `0x416750`) and `0x416F30`:
+
+* Buffer `[ebp-0x360]`, `0x30C` bytes, zeroed (`0x4167DF`). Entry of a record = 4 bytes at
+  `key_index * 4`, `key_index` from the name map built from `KeyboardLayout.xml` (`0x41A3C0`
+  lookup; fallback `0x458AB0`). Entries 0..=142 precede the marker.
+* Marker: `mov word [ebp-0x122], 0x55AA` (`0x4169FB`, `0x417688`) = bytes `AA 55` at table
+  offset `0x23E` (`0x360 - 0x122`). Sent length: `0x2B6` (`push 0x2B6`, `0x416A10`) for `0x11`,
+  `0x2AC` (`push 0x2AC`, `0x417697`) for `0x27`; the rest of the buffer is never sent.
+* Records of type 0 and 4 write nothing. The configuration comes from the SQLite table
+  `t_key_data(profile, keyvalue, fnlayer, ...)`; the default configuration has no rows, so the
+  default table is all zero plus the marker (an all-zero entry = no override). The Fn builder
+  skips keys in the `fnlayer_disable` map (none in `KeyboardLayout.xml`).
+* Sequence per layer (each its own transaction): `04 18`; `04 11|27` with data `byte[8] = 9`
+  (`mov byte [ebp-0x4c], 9`); table in 64-byte chunks (11 reports, last one zero padded);
+  `04 02`; `04 F0`.
+
+Entry conversion (as implemented; supersedes the guessed names in section 6):
+
+| Record type | Entry | Source |
+|---|---|---|
+| 2 normal key (`+0x1C` code, `+0x20` modifier) | `02 conv(mod) conv(code) 00`; modifier key alone: `02 conv(code) 00 00` | `0x416A8E..0x416AEC`; `conv` = `0x459EC0` (HID `E0..E7` -> `1 << (x-E0)`, else unchanged) |
+| 5 mouse | `01` + word | words `0x101 0x401 0x201 0x301 0x103 0xFF03 0x801 0x1001` stored little-endian at `+1` |
+| 6 consumer | `03 code 00 00` | `CD B7 B6 B5 E9 EA E2` |
+| 7 shortcut | `02` + word | words `0x708 0x808 0xF08 0x1A01 0x2B04 0x601 0x1901 0x1B01` (= Win+D, Win+E, Win+L, Ctrl+W, Alt+Tab, Ctrl+C/V/X: modifier mask, key) |
+| 12 consumer usage | `03 lo hi 00` | `0x415090`, codes 500..517 (jump table `0x415238`): `0194 0192 018A 0183 CD B7 B6 B5 E9 EA E2 0223 0227 0226 0224 0225 022A 0221` = the 18 function icons |
+
+Corrections to section 6: the type 5 words 6 and 7 are `0xFF03` and `0x0801` (entries
+`01 03 FF 00` wheel down, `01 01 08 00` button 4), not `0x03FF`/`0x0108`; `ek375::keymap` was fixed.
+Type 1 writes `05 03 00 00` (not used by the UI).
+
+Left UI-only / unsent: the Momentary / Toggle Fn links (record types 8..11 and the Fn key record
+are not tied to those labels with confidence); F1-F3/D3 custom records and macro slots are not
+created by the UI. The unconfigured table (all zero) is exactly the original default; real
+writes stay behind `EK375_DRY_RUN`.
+
+### 5.7a `0x72` TFT boot-animation upload (verified rebuild, `src/lcd.rs`)
+
+Verified against `DeviceDriver.exe` `0x4237A0` and `mui.dll` (`GetImageRGB565Data` `0x1004E8F0`,
+`GetImageRect` `0x1004FAB0`). This corrects 5.7 above:
+
+* Sequence: feature `04 18`; feature `04 72`; `chunk_count` output reports (report id 0 + 4096 bytes,
+  `0x4571F0`, MI_02); feature `04 02`. No `0xF0`. Feature reports use `0x456E40` with Sleep(1 ms).
+* `04 72` header (buffer byte index = SPEC "byte[n]"): byte 2 = `LCDViewList::GetCurSel() + 1`
+  (IAT `0x557864`; NOT the frame count), byte 8 = chunk count low, byte 9 = chunk count high.
+  `chunk_count = ceil((n * 0x7800 + 0x100) / 4096)`, `n = min(frames, 255)` (`0x423800`).
+* Stream: `n * 0x7800 + 0x1100` bytes pre-filled `0xFF`; byte 0 = n; byte `1 + i` = delay of frame
+  `i`; frame `i` at `0x100 + i * 0x7800`; chunk `k` = stream bytes `k * 4096 ..`.
+* Pixels: 160 x 96, top-down, `(R&F8)<<8 | (G&FC)<<3 | B>>3` stored low byte first (little-endian
+  RGB565). The source image is drawn centred, aspect preserved, into the 160 x 96 rect: larger
+  images scale to fit (both sides larger: width fit when `w/h > 1.69`, else height fit), smaller
+  images keep their size; the rest is black.
+* Delay byte: `v = delay_time / 2`; byte = `v` if `v > 1` else 1 (`0x423A19..0x423A34`).
+  `delay_time` = `t_ledframe_data.delay_time` (record `+0xC`), UI range 30..500 ms (string 807), so
+  the unit is 2 ms. This unit is INFERRED (range fits a byte); hence `0x72` is forced to dry-run
+  (`live::LCD_UPLOAD_REAL_SEND = false`).
+* Progress: after chunk `i`, `SetProgress(100 * i / chunk_count)` (`0x423CE1`).
+* Buttons (screen 05): "Tải lên bàn phím" (string 821/848 "Save data and upload boot animation")
+  = this upload of the selected view; "Mới"/"Nhập" create / import a view (GIF decode, no device I/O);
+  "Lưu GIF" persists the edit locally, "Xuất GIF" exports it. None of these write to the keyboard.
+* `0x19`/`0x15` (`0x42F9A0`): glyph packing still unresolved, not implemented. The editor's text
+  overlay is drawn into the frame pixels by the host (`ImageView::AddText`), so the upload does not
+  use it; the Văn bản / Cỡ chữ controls stay UI-only here (placement/font not recovered).
+
+
+### 5.14 Music rhythm lighting (screen 08, `src/music.rs`, `ui/src/screens/music_audio.rs`)
+
+Host-computed frames sent with `0x20` (same builder path as 5.6, `crate::perkey`); no new command.
+
+* Audio object embedded at `this+0x91C` (`0x463060` init, `0x463940` starts thread `0x464450`). Source:
+  WASAPI loopback of the default render device (`"Default Loopback Device"` `0x576E00`,
+  `IAudioCaptureClient::GetBuffer` = vtable `+0xC` at `0x4633A4`; float samples). Implemented with cpal's WASAPI host.
+* Thread period `Sleep(0xF)` = 15 ms (`0x464978`), idle `0x1F4`. Analysis `0x463320`: spectrum x `0x414/100` (0.8) decay;
+  every 4 floats (2 stereo frames) -> `sum*0.25*2*gain` pushed twice into a 512-float ring (`0x597278`);
+  Hann-type window table `0x404C4` over the first 256 floats (`0x462260`); FFT `0x462320`; weight `0x596D28`
+  (`0.04 + i/256*0.5`); `m = sqrt(re²+im²)`; `v = min(1, log10(1.1 m)*0.5 + 0.9 m)` (`0x576ECC/EB4/EB8`,
+  `_libm_sse2_log10_precise`); 64 bins x 4 columns, `spec = max(spec, v)`; box smoothing radius 8 (`0x408=1`, `0x40C=8`);
+  display easing factor `[0x40450]` = 1.0 (no easing).
+* `gain = amplitude slider * 10` (`0x436410`: `[this+0xD20] = pos*10` = `obj+0x404`, default `0x10E`).
+  "Biên độ" = that slider; "Độ sáng nền" = `[this+0x40D4C]` (= `obj+0x40430`, 0..100) -> background image brightness
+  `int(pct*2.55)`; foreground image always 100 %. Combos: `[0x40D70]` (= `obj+0x40454`, visualisation) and
+  `[0x40D50]` (= `obj+0x40434`, background) are the `GetCurSel` index = mode of the `0x4640C0` switch (21 cases,
+  table `0x4643FC`).
+* Modes: 0..8 solid COLORREF (`0`, white, red, orange `0x40FF`, yellow, green, cyan, blue, purple `0xFF0040`) = strings
+  670..678 (`mode = string id - 670`); 9..14 vertical palette gradients (`0x463A90`: 9 green/yellow/red = string 679,
+  10 green/white/red, 11 blue/cyan/white, 12 red/white/blue, 13 rainbow, 14 reversed rainbow); 15 rainbow across columns
+  scrolling with the phase (`0x463CA0`); 16 HSV, columns counted down (`0x463E10`); 17/18 hue wheel around a centre
+  (`0x463EB0`, radius `0x20`/`0x40`); 19 solid HSV hue = phase; 20 solid sine colour (`0x463FA0`). Phase `+= 500/100`
+  per tick, reset at 360 (`0x404BC`). All 21 are implemented. UI items map by string id (685 Rainbow = 15, 686 Rainbow
+  Reverse = 16, 687 Chromatography = 17, 688 Spectrum Cycle = 18, 670..673 = 0..3): **Inferred** from the colour names
+  matching cases 0..8 exactly; the exe default `obj+0x40454 = 0xF` is the saved-profile index, not verified.
+* Frame (`0x464450`): 256x64 image, pixel = foreground when `spec[col] > (64-row)*0.015625`, else background. Keys
+  (`0x435870`/`0x4357C0`): grid `0x56BC80` (6x23 HID codes), sample row `2+10r+5` = 7,17..57, column `11c`.
+  Upload only when a key is non-black (`0x435950`); the rebuild also sends one dark frame when the last lit frame ends.
+* Not recovered: absolute FFT scale (`0x462320` normalisation; `FFT_NORM = 1/256` is a calibration), packed output order
+  (assumed re, im per bin), the silence-fade flags `0x40438/0x40439/0x418C7` (all default 0 = not used), smoothing modes
+  other than the default, window types 2/3.
+* Rate: the original calls the frame at its 15 ms tick; the rebuild computes at 15 ms and queues `Action::Live`
+  requests at most every 150 ms (`live.rs` coalesces/throttles; faster rate not verified for the real device).

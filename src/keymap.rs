@@ -133,8 +133,8 @@ const KEYBOARD_ENTRIES: [(u8, [u8; 4]); 8] = [
     (3, [0x01, 0x01, 0x02, 0x00]),
     (4, [0x01, 0x01, 0x03, 0x00]),
     (5, [0x01, 0x03, 0x01, 0x00]),
-    (6, [0x01, 0xFF, 0x03, 0x00]),
-    (7, [0x01, 0x08, 0x01, 0x00]),
+    (6, [0x01, 0x03, 0xFF, 0x00]),
+    (7, [0x01, 0x01, 0x08, 0x00]),
     (8, [0x01, 0x01, 0x10, 0x00]),
 ];
 
@@ -221,6 +221,30 @@ impl fmt::Display for KeymapError {
 impl std::error::Error for KeymapError {}
 
 impl KeyAction {
+    /// Normal key (record type 2, `0x416A8E`): `[02, conv(modifier), conv(code), 00]` where
+    /// `conv` is `0x459EC0` (HID `E0..=E7` -> bit mask `1 << (x - E0)`, 0 -> 0, else unchanged).
+    /// `modifier` is a HID modifier usage (`E0..=E7`) or 0. A modifier key alone (`code` in
+    /// `E0..=E7`, no modifier) is `[02, mask, 00, 00]`; `code` 0 is `[02, 0, 0, 0]` (disabled).
+    pub fn key(modifier: u8, code: u8) -> KeyAction {
+        fn conv(x: u8) -> u8 {
+            if (0xE0..=0xE7).contains(&x) {
+                1 << (x - 0xE0)
+            } else {
+                x
+            }
+        }
+        if modifier == 0 && (0xE0..=0xE7).contains(&code) {
+            return KeyAction::Raw([0x02, conv(code), 0, 0]);
+        }
+        KeyAction::Raw([0x02, conv(modifier), conv(code), 0])
+    }
+
+    /// Consumer usage (record type 12, `0x415090`): `[03, usage lo, usage hi, 00]`.
+    pub fn consumer_usage(usage: u16) -> KeyAction {
+        let [lo, hi] = usage.to_le_bytes();
+        KeyAction::Raw([0x03, lo, hi, 0])
+    }
+
     /// Encodes the action as a 4-byte entry.
     ///
     /// Fails only when a keyboard, consumer or mouse subtype is not in the
@@ -313,8 +337,8 @@ mod tests {
             (3, [0x01, 0x01, 0x02, 0x00]),
             (4, [0x01, 0x01, 0x03, 0x00]),
             (5, [0x01, 0x03, 0x01, 0x00]),
-            (6, [0x01, 0xFF, 0x03, 0x00]),
-            (7, [0x01, 0x08, 0x01, 0x00]),
+            (6, [0x01, 0x03, 0xFF, 0x00]),
+            (7, [0x01, 0x01, 0x08, 0x00]),
             (8, [0x01, 0x01, 0x10, 0x00]),
         ];
         for (subtype, entry) in spec {
@@ -366,8 +390,8 @@ mod tests {
             (0x0201, 3),
             (0x0301, 4),
             (0x0103, 5),
-            (0x03FF, 6),
-            (0x0108, 7),
+            (0xFF03, 6),
+            (0x0801, 7),
             (0x1001, 8),
         ];
         for (word, subtype) in words {

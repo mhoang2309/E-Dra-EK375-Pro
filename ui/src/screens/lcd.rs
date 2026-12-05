@@ -4,6 +4,7 @@
 use crate::widgets::skin::Backdrop;
 use crate::gditext;
 use super::Shared;
+use std::sync::{Arc, Mutex};
 use crate::strings::kb;
 use crate::theme::{self, ACCENT, LIST_ALPHA, PANEL_ALPHA};
 use crate::widgets::lcd_gif;
@@ -44,8 +45,77 @@ const SWATCHES: [Color32; 6] = [
     Color32::from_rgb(255, 64, 217),
 ];
 
+/// The animation being edited: 160 x 96 RGBA frames (alpha 255) with their delays in ms.
+struct Doc {
+    rgba: Vec<Vec<u8>>,
+    delays: Vec<u32>,
+    tex: Vec<TextureHandle>,
+    dirty: bool,
+}
+
+impl Doc {
+    fn from_frames(ctx: &egui::Context, rgba: Vec<Vec<u8>>, delays: Vec<u32>) -> Doc {
+        let tex = rgba
+            .iter()
+            .enumerate()
+            .map(|(i, f)| ctx.load_texture(format!("lcd_frame{i}"), ColorImage::from_rgba_unmultiplied([160, 96], f), TextureOptions::NEAREST))
+            .collect();
+        Doc { rgba, delays, tex, dirty: false }
+    }
+
+    fn black(ctx: &egui::Context) -> Doc {
+        Doc::from_frames(ctx, vec![ek375::lcd::fit_frame(&[], 0, 0)], vec![100])
+    }
+}
+
+/// Decode a GIF/PNG file into fitted 160 x 96 frames (like `LoadGIFImageFile`: every frame is
+/// scaled/centred into the TFT rect, delays clamped to the editor's 30..=500 ms).
+fn import_bytes(bytes: &[u8], is_gif: bool) -> Result<(Vec<Vec<u8>>, Vec<u32>), String> {
+    use ek375::lcd::{fit_frame, DELAY_MAX_MS, DELAY_MIN_MS, MAX_FRAMES};
+    if is_gif {
+        let g = lcd_gif::decode(bytes, MAX_FRAMES).filter(|g| !g.frames.is_empty()).ok_or("GIF không hợp lệ")?;
+        let rgba = g.frames.iter().map(|f| fit_frame(&f.rgba, g.w, g.h)).collect();
+        let delays = g.frames.iter().map(|f| f.delay_ms.clamp(DELAY_MIN_MS, DELAY_MAX_MS)).collect();
+        Ok((rgba, delays))
+    } else {
+        let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgba8();
+        Ok((vec![fit_frame(img.as_raw(), img.width() as usize, img.height() as usize)], vec![100]))
+    }
+}
+
+fn encode_gif(doc: &Doc) -> Result<Vec<u8>, String> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    let mut out = Vec::new();
+    {
+        let mut enc = GifEncoder::new(&mut out);
+        enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
+        for (f, &ms) in doc.rgba.iter().zip(&doc.delays) {
+            let img = image::RgbaImage::from_raw(160, 96, f.clone()).ok_or("frame size")?;
+            let delay = image::Delay::from_numer_denom_ms(ms, 1);
+            enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay)).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(out)
+}
+
+/// Where "Lưu GIF" keeps the edited animation.
+fn saved_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME"))?;
+    Some(std::path::PathBuf::from(base).join("ek375").join("lcd_saved.gif"))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    New,
+    Import,
+    Save,
+    Export,
+    Upload,
+}
+
 #[derive(Clone)]
 struct Tex {
+    doc: Arc<Mutex<Doc>>,
     frames: Vec<TextureHandle>,
     delays: Vec<u32>,
     card_hover: TextureHandle,
@@ -76,6 +146,11 @@ struct State {
     base: usize,
     canvas: Playhead,
     thumb: Playhead,
+    /// Filmstrip badge being edited: frame index and the text typed so far.
+    edit_delay: Option<(usize, String)>,
+    /// Status line (text, time it was set) and the time the upload finished.
+    msg: Option<(String, f64)>,
+    done_at: f64,
 }
 
 /// Position of a GIF player: current frame and the time (seconds) it is due to advance.
@@ -107,23 +182,22 @@ fn load(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
     ctx.load_texture(name, ci, TextureOptions::LINEAR)
 }
 
-fn load_tex(ctx: &egui::Context) -> Tex {
-    let gif = lcd_gif::decode(GIF, usize::MAX);
-    let (mut frames, mut delays) = (Vec::new(), Vec::new());
-    if let Some(g) = gif.filter(|g| !g.frames.is_empty()) {
-        for (i, f) in g.frames.iter().enumerate() {
-            let ci = ColorImage::from_rgba_unmultiplied([g.w, g.h], &f.rgba);
-            frames.push(ctx.load_texture(format!("lcd_frame{i}"), ci, TextureOptions::NEAREST));
-            delays.push(f.delay_ms);
+fn load_tex(ctx: &egui::Context, frozen: bool) -> Tex {
+    // Live mode restores the animation saved with "Lưu GIF"; screenshots always use the bundled one.
+    let saved = if frozen { None } else { saved_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| import_bytes(&b, true).ok()) };
+    let (rgba, delays) = saved.unwrap_or_else(|| {
+        let gif = lcd_gif::decode(GIF, usize::MAX);
+        if let Some(g) = gif.filter(|g| !g.frames.is_empty() && g.w == 160 && g.h == 96) {
+            (g.frames.iter().map(|f| f.rgba.clone()).collect(), g.frames.iter().map(|f| f.delay_ms).collect())
+        } else {
+            // Fallback: generated dark purple frames.
+            let f = |i: usize| -> Vec<u8> { (0..160 * 96).flat_map(|p| [(0x50 + (p % 160 + i * 13) % 40) as u8, 0x10, 0x40, 255]).collect() };
+            ((0..STRIP_FRAMES).map(f).collect(), vec![40; STRIP_FRAMES])
         }
-    } else {
-        // Fallback: generated dark purple frames.
-        for i in 0..STRIP_FRAMES {
-            let px: Vec<u8> = (0..160 * 96).flat_map(|p| [(0x50 + (p % 160 + i * 13) % 40) as u8, 0x10, 0x40, 255]).collect();
-            frames.push(ctx.load_texture(format!("lcd_frame{i}"), ColorImage::from_rgba_unmultiplied([160, 96], &px), TextureOptions::NEAREST));
-            delays.push(40);
-        }
-    }
+    });
+    let doc = Doc::from_frames(ctx, rgba, delays);
+    let (frames, delays) = (doc.tex.clone(), doc.delays.clone());
+    let doc = Arc::new(Mutex::new(doc));
     let icons: [(&str, &[u8]); 6] = [
         ("lcd_add", skin!("imgbtn_lcd_add.png")),
         ("lcd_copy", skin!("imgbtn_lcd_copy.png")),
@@ -133,6 +207,7 @@ fn load_tex(ctx: &egui::Context) -> Tex {
         ("lcd_del", skin!("imgbtn_lcd_del.png")),
     ];
     Tex {
+        doc,
         frames,
         delays,
         card_hover: load(ctx, "lcdlist_hover", skin!("lcdlist_item_hover.png")),
@@ -191,11 +266,18 @@ fn text(p: &Painter, pos: egui::Pos2, a: Align2, s: &str, font: egui::FontId, c:
 pub fn show(ui: &mut Ui, s: &mut Shared) {
     let ctx = ui.ctx().clone();
     let id = ui.id().with("lcd_state");
-    let tex: Tex = ctx.data_mut(|d| d.get_temp::<Tex>(id.with("tex"))).unwrap_or_else(|| {
-        let t = load_tex(&ctx);
+    let mut tex: Tex = ctx.data_mut(|d| d.get_temp::<Tex>(id.with("tex"))).unwrap_or_else(|| {
+        let t = load_tex(&ctx, s.frozen);
         ctx.data_mut(|d| d.insert_temp(id.with("tex"), t.clone()));
         t
     });
+    {
+        // The document may have been edited (import / new / delay): use its current frames.
+        let d = tex.doc.lock().unwrap();
+        tex.frames = d.tex.clone();
+        tex.delays = d.delays.clone();
+    }
+    let doc = tex.doc.clone();
     let mut st: State = ctx.data_mut(|d| d.get_temp::<State>(id)).unwrap_or(State {
         grid: false,
         selected: 0,
@@ -210,6 +292,9 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         base: 0,
         canvas: Playhead::default(),
         thumb: Playhead::default(),
+        edit_delay: None,
+        msg: None,
+        done_at: 0.0,
     });
     let p = ui.painter().clone();
     let white = Color32::WHITE;
@@ -226,6 +311,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(wake.clamp(0.005, 1.0)));
     }
+    let mut act: Option<Act> = None;
     let frame0 = &tex.frames[if s.frozen { 0 } else { st.thumb.cur.min(nframes - 1) }];
     let frame_total = if s.frozen { FRAME_COUNT } else { nframes };
 
@@ -254,6 +340,10 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 
     for (label, cx, hit) in [(kb(803), 106.0, Rect::from_min_max(pos2(71.0, 675.0), pos2(140.0, 719.0))), (kb(804), 175.0, Rect::from_min_max(pos2(142.0, 675.0), pos2(210.0, 719.0)))] {
         let r = ui.interact(hit, id.with(("lcdleft", cx as i32)), Sense::click());
+        if r.clicked() && !s.frozen {
+            // 803 "Mới" = new empty animation, 804 "Nhập" = import a GIF/PNG file.
+            act = Some(if cx < 140.0 { Act::New } else { Act::Import });
+        }
         let hv = s.hovered(&r);
         text(&p, pos2(cx, 700.0), Align2::CENTER_CENTER, &label, theme::semibold(18.0), if hv { ACCENT } else { white }, Backdrop::Panel(BAR_ALPHA));
     }
@@ -345,7 +435,42 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         img(&sp, &tex.frames[n], ir, None, white);
         let badge = Rect::from_min_max(pos2(rect.max.x - 41.0, 626.0), pos2(rect.max.x, 648.0));
         sp.rect_filled(badge, Rounding { nw: 4.0, ne: 0.0, sw: 0.0, se: 4.0 }, ACCENT);
-        text(&sp, badge.center(), Align2::CENTER_CENTER, &tex.delays[n].to_string(), theme::semibold(14.0), Color32::BLACK, Backdrop::flat(ACCENT));
+        let editing = st.edit_delay.as_ref().map_or(false, |(k, _)| *k == n) && !s.frozen;
+        if editing {
+            // Enter = this frame, Ctrl+Enter = all frames (strings 825/826), Esc = cancel; 30..=500 ms.
+            let buf = &mut st.edit_delay.as_mut().unwrap().1;
+            let te = ui.put(
+                badge.intersect(strip_clip),
+                egui::TextEdit::singleline(buf).frame(false).font(theme::semibold(14.0)).text_color(Color32::BLACK).horizontal_align(egui::Align::Center).desired_width(40.0),
+            );
+            te.request_focus();
+            let (enter, esc, ctrl) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape), i.modifiers.command));
+            if enter || esc || te.lost_focus() {
+                if !esc {
+                    if let Ok(v) = buf.trim().parse::<u32>() {
+                        let v = v.clamp(ek375::lcd::DELAY_MIN_MS, ek375::lcd::DELAY_MAX_MS);
+                        let mut d = doc.lock().unwrap();
+                        if ctrl {
+                            d.delays.iter_mut().for_each(|x| *x = v);
+                        } else if let Some(x) = d.delays.get_mut(n) {
+                            *x = v;
+                        }
+                        d.dirty = true;
+                    }
+                }
+                st.edit_delay = None;
+            }
+        } else {
+            text(&sp, badge.center(), Align2::CENTER_CENTER, &tex.delays[n].to_string(), theme::semibold(14.0), Color32::BLACK, Backdrop::flat(ACCENT));
+            if !s.frozen && !(s.frozen && i >= STRIP_FRAMES) {
+                let br = ui.interact(badge.intersect(strip_clip), id.with(("badge", i)), Sense::click());
+                if br.clicked() {
+                    st.selected = n;
+                    st.edit_delay = Some((n, tex.delays[n].to_string()));
+                }
+                br.on_hover_text(kb(807));
+            }
+        }
     }
     p.line_segment([pos2(305.0, 662.5), pos2(925.0, 662.5)], Stroke::new(1.0_f32, Color32::from_gray(36)));
     p.rect_filled(Rect::from_min_size(pos2(305.0, 660.0), vec2(100.0, 5.0)), 2.5, Color32::from_rgb(221, 198, 19));
@@ -435,9 +560,12 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         }
     }
     // Buttons.
+    let dirty = doc.lock().unwrap().dirty;
+    let upload_progress = crate::screens::device_hook_lcd::progress();
     let btns: [(f32, f32, String, bool, bool); 4] = [
         (580.0, 30.0, kb(827), true, false),
-        (615.0, 30.0, kb(819), false, false),
+        // "Lưu GIF" is greyed until the animation has been edited (as in the reference).
+        (615.0, 30.0, kb(819), dirty, false),
         (650.0, 30.0, kb(820), true, false),
         (686.0, 26.0, kb(821), true, true),
     ];
@@ -447,6 +575,14 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         // "Hiệu chỉnh thời gian" (kb 827): sync the keyboard clock (0x28) via the device service.
         if i == 0 && resp.clicked() && !s.frozen {
             crate::live::send(crate::live::DeviceCmd::SyncTime(None));
+        }
+        if resp.clicked() && !s.frozen && *enabled {
+            match i {
+                1 => act = Some(Act::Save),
+                2 => act = Some(Act::Export),
+                3 => act = Some(Act::Upload),
+                _ => {}
+            }
         }
         let hv = *enabled && s.hovered(&resp);
         if *solid {
@@ -469,9 +605,116 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                 dot(x0 + cx + 2.0 * sx, y0 + cy + sy, 1.0, 1.0);
             }
         }
+        let mut label = label.clone();
+        if i == 3 {
+            use crate::screens::device_hook_lcd::Progress;
+            match upload_progress {
+                Progress::Running(done, total) => {
+                    // Progress bar over the button; chunks done of total (0x4237A0 SetProgress).
+                    let frac = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+                    let bar = Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2((r.width() - 2.0) * frac, r.height() - 2.0));
+                    p.rect_filled(bar, Rounding::same(2.0), Color32::from_rgb(0x8A, 0x45, 0x10));
+                    label = format!("{}%", (frac * 100.0) as u32);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Progress::Done(ok) => {
+                    label = if ok { "Đã gửi (thử)".to_string() } else { "Lỗi tải lên".to_string() };
+                    if st.done_at == 0.0 {
+                        st.done_at = now.max(0.001);
+                    } else if now - st.done_at > 3.0 {
+                        st.done_at = 0.0;
+                        crate::screens::device_hook_lcd::clear();
+                    }
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                }
+                Progress::Idle => {}
+            }
+        }
         let col = if *enabled { Color32::BLACK } else { Color32::from_gray(0x80) };
+        let label = &label;
         let nudge = match label.as_str() { "Lưu GIF" => vec2(-1.0, 0.0), "Tải lên bàn phím" => vec2(0.0, 1.0), _ => vec2(0.0, 0.0) };
         text(&p, r.center() - vec2(0.0, 1.0) + nudge, Align2::CENTER_CENTER, label, theme::semibold(16.0), col, if *solid { Backdrop::Flat([0x47, 0x45, 0x3F]) } else { Backdrop::Panel(LIST_ALPHA) });
+    }
+
+    // ---- Actions (file dialogs and uploads run here, after all widgets) ------------------------
+    if let Some(a) = act {
+        let mut say = |st: &mut State, t: String| st.msg = Some((t, now));
+        let replace = |st: &mut State, rgba: Vec<Vec<u8>>, delays: Vec<u32>, dirty: bool| {
+            let mut d = Doc::from_frames(&ctx, rgba, delays);
+            d.dirty = dirty;
+            *doc.lock().unwrap() = d;
+            st.selected = 0;
+            st.base = 0;
+            st.canvas = Playhead::default();
+            st.thumb = Playhead::default();
+            st.edit_delay = None;
+        };
+        match a {
+            Act::New => {
+                let b = Doc::black(&ctx);
+                replace(&mut st, b.rgba, b.delays, true);
+                say(&mut st, "Đã tạo ảnh động mới".into());
+            }
+            Act::Import => {
+                let pick = rfd::FileDialog::new().add_filter("GIF / PNG", &["gif", "png"]).pick_file();
+                if let Some(path) = pick {
+                    let is_gif = path.extension().map_or(false, |e| e.eq_ignore_ascii_case("gif"));
+                    match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| import_bytes(&b, is_gif)) {
+                        Ok((rgba, delays)) => {
+                            let n = rgba.len();
+                            replace(&mut st, rgba, delays, true);
+                            say(&mut st, format!("Đã nhập {n} khung"));
+                        }
+                        Err(e) => say(&mut st, format!("Lỗi nhập: {e}")),
+                    }
+                }
+            }
+            Act::Save | Act::Export => {
+                let target = if a == Act::Save {
+                    saved_path()
+                } else {
+                    rfd::FileDialog::new().add_filter("GIF", &["gif"]).set_file_name("animation.gif").save_file()
+                };
+                if let Some(path) = target {
+                    let res = encode_gif(&doc.lock().unwrap()).and_then(|bytes| {
+                        if let Some(dir) = path.parent() {
+                            let _ = std::fs::create_dir_all(dir);
+                        }
+                        std::fs::write(&path, bytes).map_err(|e| e.to_string())
+                    });
+                    match res {
+                        Ok(()) => {
+                            if a == Act::Save {
+                                doc.lock().unwrap().dirty = false;
+                            }
+                            say(&mut st, format!("Đã lưu {}", path.display()));
+                        }
+                        Err(e) => say(&mut st, format!("Lỗi lưu GIF: {e}")),
+                    }
+                }
+            }
+            Act::Upload => {
+                use crate::screens::device_hook_lcd::{self as hook, Progress};
+                if !matches!(hook::progress(), Progress::Running(..)) {
+                    let frames: Vec<ek375::lcd::Frame> = {
+                        let d = doc.lock().unwrap();
+                        d.rgba.iter().zip(&d.delays).take(ek375::lcd::MAX_FRAMES).map(|(f, &ms)| ek375::lcd::Frame { rgb565: ek375::lcd::rgba_to_rgb565(f), delay_ms: ms }).collect()
+                    };
+                    match hook::submit(ek375::lcd::Upload { view: crate::live::LCD_VIEW_BYTE, frames }) {
+                        Ok(()) => say(&mut st, "Đang tải lên bàn phím…".into()),
+                        Err(e) => say(&mut st, format!("Không tải lên được: {e}")),
+                    }
+                }
+            }
+        }
+    }
+    if let Some((m, t)) = st.msg.clone() {
+        if !s.frozen && now - t < 4.0 {
+            text(&p, CANVAS.min + vec2(10.0, 12.0), Align2::LEFT_TOP, &m, theme::regular(14.0), Color32::from_gray(0xD0), Backdrop::Flat([0, 0, 0]));
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        } else {
+            st.msg = None;
+        }
     }
 
     ctx.data_mut(|d| d.insert_temp(id, st));
