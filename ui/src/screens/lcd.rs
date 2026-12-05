@@ -45,30 +45,117 @@ const SWATCHES: [Color32; 6] = [
     Color32::from_rgb(255, 64, 217),
 ];
 
-/// The animation being edited: 160 x 96 RGBA frames (alpha 255) with their delays in ms.
+/// Editor view scale: the canvas shows and edits a sharp `HI`x copy of every frame (480 x 288);
+/// the keyboard gets the 160 x 96 `rgba` frames.
+const HI: usize = 3;
+const HW: usize = 160 * HI;
+const HH: usize = 96 * HI;
+
+fn black_rgba(w: usize, h: usize) -> Vec<u8> {
+    (0..w * h).flat_map(|_| [0, 0, 0, 255]).collect()
+}
+
+/// `src` (`sw x sh` RGBA) fitted into the `HW x HH` view exactly where `fit_frame` puts it in
+/// 160 x 96 (same rect, times `HI`), resampled from the source itself (Lanczos), alpha over black.
+fn fit_hi(src: &[u8], sw: usize, sh: usize) -> Vec<u8> {
+    let mut out = black_rgba(HW, HH);
+    if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+        return out;
+    }
+    let (dx, dy, dw, dh) = ek375::lcd::fit_rect(sw, sh, 160, 96);
+    let (dx, dy, dw, dh) = (dx.max(0) as usize * HI, dy.max(0) as usize * HI, dw.max(1) as usize * HI, dh.max(1) as usize * HI);
+    let Some(img) = image::RgbaImage::from_raw(sw as u32, sh as u32, src[..sw * sh * 4].to_vec()) else { return out };
+    let img = if (sw, sh) == (dw, dh) {
+        img
+    } else {
+        let filter = if dw > sw { image::imageops::FilterType::CatmullRom } else { image::imageops::FilterType::Lanczos3 };
+        image::imageops::resize(&img, dw as u32, dh as u32, filter)
+    };
+    for y in 0..dh.min(HH - dy) {
+        for x in 0..dw.min(HW - dx) {
+            let p = img.get_pixel(x as u32, y as u32).0;
+            let a = p[3] as u32;
+            let o = ((dy + y) * HW + dx + x) * 4;
+            for c in 0..3 {
+                out[o + c] = ((p[c] as u32 * a + 127) / 255) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// `HI x HI` box average of a view frame: the 160 x 96 frame sent to the keyboard.
+fn down_hi(hi: &[u8]) -> Vec<u8> {
+    let mut out = black_rgba(160, 96);
+    for y in 0..96 {
+        for x in 0..160 {
+            for c in 0..3 {
+                let mut s = 0u32;
+                for j in 0..HI {
+                    for i in 0..HI {
+                        s += hi[((y * HI + j) * HW + x * HI + i) * 4 + c] as u32;
+                    }
+                }
+                out[(y * 160 + x) * 4 + c] = ((s + (HI * HI / 2) as u32) / (HI * HI) as u32) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// The animation being edited: 160 x 96 RGBA frames (alpha 255, sent to the keyboard), their
+/// sharp `HW x HH` view copies and their delays in ms.
 struct Doc {
     rgba: Vec<Vec<u8>>,
+    /// View copy of each frame; `None` = not made yet (made from `rgba` on first use).
+    hi: Vec<Option<Vec<u8>>>,
     delays: Vec<u32>,
     tex: Vec<TextureHandle>,
+    /// Canvas textures of the view copies, made when a frame is first shown.
+    htex: Vec<Option<TextureHandle>>,
     dirty: bool,
-    /// Edit history: (frame index, pixels before the edit), newest last.
-    undo: Vec<(usize, Vec<u8>)>,
+    /// Edit history: (frame index, frame and view pixels before the edit), newest last.
+    undo: Vec<(usize, Vec<u8>, Option<Vec<u8>>)>,
+}
+
+fn small_tex(ctx: &egui::Context, i: usize, f: &[u8]) -> TextureHandle {
+    ctx.load_texture(format!("lcd_frame{i}"), ColorImage::from_rgba_unmultiplied([160, 96], f), TextureOptions::LINEAR)
 }
 
 impl Doc {
-    fn from_frames(ctx: &egui::Context, rgba: Vec<Vec<u8>>, delays: Vec<u32>) -> Doc {
-        let tex = rgba
-            .iter()
-            .enumerate()
-            .map(|(i, f)| ctx.load_texture(format!("lcd_frame{i}"), ColorImage::from_rgba_unmultiplied([160, 96], f), TextureOptions::NEAREST))
-            .collect();
-        Doc { rgba, delays, tex, dirty: false, undo: Vec::new() }
+    fn from_frames(ctx: &egui::Context, rgba: Vec<Vec<u8>>, mut hi: Vec<Option<Vec<u8>>>, delays: Vec<u32>) -> Doc {
+        let tex = rgba.iter().enumerate().map(|(i, f)| small_tex(ctx, i, f)).collect();
+        hi.resize(rgba.len(), None);
+        let htex = vec![None; rgba.len()];
+        Doc { rgba, hi, delays, tex, htex, dirty: false, undo: Vec::new() }
     }
 
-    /// Re-upload frame `i`'s texture after its pixels changed.
+    /// Frame `i`'s view pixels, made from the 160 x 96 frame when missing.
+    fn hi_px(&mut self, i: usize) -> &mut Vec<u8> {
+        if self.hi[i].is_none() {
+            self.hi[i] = Some(fit_hi(&self.rgba[i], 160, 96));
+        }
+        self.hi[i].as_mut().unwrap()
+    }
+
+    /// Canvas texture of frame `i` (`HW x HH`, shown 1:1).
+    fn hi_tex(&mut self, ctx: &egui::Context, i: usize) -> TextureHandle {
+        if let Some(t) = self.htex.get(i).cloned().flatten() {
+            return t;
+        }
+        let img = ColorImage::from_rgba_unmultiplied([HW, HH], self.hi_px(i));
+        let t = ctx.load_texture(format!("lcd_hi{i}"), img, TextureOptions::LINEAR);
+        self.htex[i] = Some(t.clone());
+        t
+    }
+
+    /// Re-upload frame `i`'s textures after its pixels changed.
     fn refresh(&mut self, i: usize) {
         if let (Some(t), Some(f)) = (self.tex.get_mut(i), self.rgba.get(i)) {
-            t.set(ColorImage::from_rgba_unmultiplied([160, 96], f), TextureOptions::NEAREST);
+            t.set(ColorImage::from_rgba_unmultiplied([160, 96], f), TextureOptions::LINEAR);
+        }
+        if let (Some(Some(t)), Some(Some(f))) = (self.htex.get_mut(i), self.hi.get(i)) {
+            t.set(ColorImage::from_rgba_unmultiplied([HW, HH], f), TextureOptions::LINEAR);
         }
         self.dirty = true;
     }
@@ -76,7 +163,7 @@ impl Doc {
     /// Remember frame `i` before an edit (undo keeps the last 50).
     fn snapshot(&mut self, i: usize) {
         if let Some(f) = self.rgba.get(i) {
-            self.undo.push((i, f.clone()));
+            self.undo.push((i, f.clone(), self.hi[i].clone()));
             if self.undo.len() > 50 {
                 self.undo.remove(0);
             }
@@ -84,45 +171,81 @@ impl Doc {
     }
 
     /// Insert a frame at `at` (the history's frame indices shift, so it is cleared).
-    fn insert(&mut self, ctx: &egui::Context, at: usize, rgba: Vec<u8>, delay: u32) {
-        let t = ctx.load_texture(format!("lcd_frame{at}"), ColorImage::from_rgba_unmultiplied([160, 96], &rgba), TextureOptions::NEAREST);
+    fn insert(&mut self, ctx: &egui::Context, at: usize, rgba: Vec<u8>, hi: Option<Vec<u8>>, delay: u32) {
+        let t = small_tex(ctx, at, &rgba);
         self.rgba.insert(at, rgba);
+        self.hi.insert(at, hi);
         self.delays.insert(at, delay);
         self.tex.insert(at, t);
+        self.htex.insert(at, None);
+        self.undo.clear();
+        self.dirty = true;
+    }
+
+    fn remove(&mut self, at: usize) {
+        self.rgba.remove(at);
+        self.hi.remove(at);
+        self.delays.remove(at);
+        self.tex.remove(at);
+        self.htex.remove(at);
         self.undo.clear();
         self.dirty = true;
     }
 
     fn black(ctx: &egui::Context) -> Doc {
-        Doc::from_frames(ctx, vec![ek375::lcd::fit_frame(&[], 0, 0)], vec![100])
+        Doc::from_frames(ctx, vec![black_rgba(160, 96)], vec![Some(black_rgba(HW, HH))], vec![100])
     }
 }
 
-/// Decode a GIF/PNG file into fitted 160 x 96 frames (like `LoadGIFImageFile`: every frame is
+/// Frames read from a file: keyboard frames, view copies, delays.
+type Frames = (Vec<Vec<u8>>, Vec<Option<Vec<u8>>>, Vec<u32>);
+
+/// One source picture as (keyboard frame, view copy). A 160 x 96 picture is used as is (its view
+/// copy is made later); a larger or smaller one keeps its detail in the view copy, and the
+/// keyboard frame is the view copy averaged down.
+fn fit_both(src: &[u8], sw: usize, sh: usize) -> (Vec<u8>, Option<Vec<u8>>) {
+    if (sw, sh) == (160, 96) {
+        (ek375::lcd::fit_frame(src, sw, sh), None)
+    } else {
+        let hi = fit_hi(src, sw, sh);
+        (down_hi(&hi), Some(hi))
+    }
+}
+
+/// Decode a picture file into fitted frames (like `LoadGIFImageFile`: every frame is
 /// scaled/centred into the TFT rect, delays clamped to the editor's 30..=500 ms).
-fn import_bytes(bytes: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u32>), String> {
-    use ek375::lcd::{fit_frame, DELAY_MAX_MS, DELAY_MIN_MS, MAX_FRAMES};
+fn import_bytes(bytes: &[u8]) -> Result<Frames, String> {
+    use ek375::lcd::{DELAY_MAX_MS, DELAY_MIN_MS, MAX_FRAMES};
     // GIF (animated) by its signature; anything else the image crate can read (PNG, JPEG, BMP,
     // WebP, ICO) becomes one frame.
     if bytes.starts_with(b"GIF8") {
         let g = lcd_gif::decode(bytes, MAX_FRAMES).filter(|g| !g.frames.is_empty()).ok_or("GIF không hợp lệ")?;
-        let rgba = g.frames.iter().map(|f| fit_frame(&f.rgba, g.w, g.h)).collect();
+        let (rgba, hi) = g.frames.iter().map(|f| fit_both(&f.rgba, g.w, g.h)).unzip();
         let delays = g.frames.iter().map(|f| f.delay_ms.clamp(DELAY_MIN_MS, DELAY_MAX_MS)).collect();
-        Ok((rgba, delays))
+        Ok((rgba, hi, delays))
     } else {
         let img = image::load_from_memory(bytes).map_err(|_| "định dạng ảnh không hỗ trợ".to_string())?.to_rgba8();
-        Ok((vec![fit_frame(img.as_raw(), img.width() as usize, img.height() as usize)], vec![100]))
+        let (f, h) = fit_both(img.as_raw(), img.width() as usize, img.height() as usize);
+        Ok((vec![f], vec![h], vec![100]))
     }
 }
 
-fn encode_gif(doc: &Doc) -> Result<Vec<u8>, String> {
+/// GIF of the animation: the keyboard's 160 x 96 frames, or (`hi`) the sharp view copies, which
+/// the animation list keeps so its pictures stay sharp after a restart.
+fn encode_gif(doc: &mut Doc, hi: bool) -> Result<Vec<u8>, String> {
     use image::codecs::gif::{GifEncoder, Repeat};
     let mut out = Vec::new();
     {
-        let mut enc = GifEncoder::new(&mut out);
+        let mut enc = GifEncoder::new_with_speed(&mut out, 10);
         enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
-        for (f, &ms) in doc.rgba.iter().zip(&doc.delays) {
-            let img = image::RgbaImage::from_raw(160, 96, f.clone()).ok_or("frame size")?;
+        for i in 0..doc.rgba.len() {
+            let ms = doc.delays[i];
+            let img = if hi {
+                image::RgbaImage::from_raw(HW as u32, HH as u32, doc.hi_px(i).clone())
+            } else {
+                image::RgbaImage::from_raw(160, 96, doc.rgba[i].clone())
+            }
+            .ok_or("frame size")?;
             let delay = image::Delay::from_numer_denom_ms(ms, 1);
             enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay)).map_err(|e| e.to_string())?;
         }
@@ -156,7 +279,7 @@ fn save_library(docs: &[Arc<Mutex<Doc>>]) -> Result<std::path::PathBuf, String> 
     }
     for (i, d) in docs.iter().enumerate() {
         let mut d = d.lock().unwrap();
-        let bytes = encode_gif(&d)?;
+        let bytes = encode_gif(&mut d, true)?;
         std::fs::write(dir.join(format!("{i:02}.gif")), bytes).map_err(|e| e.to_string())?;
         d.dirty = false;
     }
@@ -252,16 +375,16 @@ fn current_rgb(st: &State) -> [u8; 3] {
     }
 }
 
-/// Round pen of `pen` px from `a` to `b` (frame pixels) on a 160 x 96 RGBA frame.
-fn paint_line(f: &mut [u8], a: egui::Pos2, b: egui::Pos2, c: [u8; 3], pen: f32) {
+/// Round pen of `pen` px from `a` to `b` (pixels) on a `w x h` RGBA frame.
+fn paint_line(f: &mut [u8], w: usize, h: usize, a: egui::Pos2, b: egui::Pos2, c: [u8; 3], pen: f32) {
     let steps = (a.distance(b).ceil() as usize).max(1);
     for s in 0..=steps {
         let q = a + (b - a) * (s as f32 / steps as f32);
         let r = pen / 2.0;
         for y in (q.y - r).floor() as i32..=(q.y + r).ceil() as i32 {
             for x in (q.x - r).floor() as i32..=(q.x + r).ceil() as i32 {
-                if (0..160).contains(&x) && (0..96).contains(&y) && egui::pos2(x as f32 + 0.5, y as f32 + 0.5).distance(q) <= r.max(0.71) {
-                    let i = (y as usize * 160 + x as usize) * 4;
+                if (0..w as i32).contains(&x) && (0..h as i32).contains(&y) && egui::pos2(x as f32 + 0.5, y as f32 + 0.5).distance(q) <= r.max(0.71) {
+                    let i = (y as usize * w + x as usize) * 4;
                     f[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
                 }
             }
@@ -301,7 +424,7 @@ fn load(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
 fn load_tex(ctx: &egui::Context, frozen: bool) -> Tex {
     // Live mode restores the animation saved with "Lưu GIF"; screenshots always use the bundled one.
     // The list folder first (one card per file), else the older single saved file.
-    let mut saved: Vec<(Vec<Vec<u8>>, Vec<u32>)> = Vec::new();
+    let mut saved: Vec<Frames> = Vec::new();
     if !frozen {
         if let Some(dir) = library_dir() {
             let mut files: Vec<_> = std::fs::read_dir(dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
@@ -313,18 +436,18 @@ fn load_tex(ctx: &egui::Context, frozen: bool) -> Tex {
             saved.extend(saved_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| import_bytes(&b).ok()));
         }
     }
-    let mut rest: Vec<Arc<Mutex<Doc>>> = saved.drain(1.min(saved.len())..).map(|(r, d)| Arc::new(Mutex::new(Doc::from_frames(ctx, r, d)))).collect();
-    let (rgba, delays) = saved.pop().unwrap_or_else(|| {
+    let mut rest: Vec<Arc<Mutex<Doc>>> = saved.drain(1.min(saved.len())..).map(|(r, h, d)| Arc::new(Mutex::new(Doc::from_frames(ctx, r, h, d)))).collect();
+    let (rgba, hi, delays) = saved.pop().unwrap_or_else(|| {
         let gif = lcd_gif::decode(GIF, usize::MAX);
         if let Some(g) = gif.filter(|g| !g.frames.is_empty() && g.w == 160 && g.h == 96) {
-            (g.frames.iter().map(|f| f.rgba.clone()).collect(), g.frames.iter().map(|f| f.delay_ms).collect())
+            (g.frames.iter().map(|f| f.rgba.clone()).collect(), Vec::new(), g.frames.iter().map(|f| f.delay_ms).collect())
         } else {
             // Fallback: generated dark purple frames.
             let f = |i: usize| -> Vec<u8> { (0..160 * 96).flat_map(|p| [(0x50 + (p % 160 + i * 13) % 40) as u8, 0x10, 0x40, 255]).collect() };
-            ((0..STRIP_FRAMES).map(f).collect(), vec![40; STRIP_FRAMES])
+            ((0..STRIP_FRAMES).map(f).collect(), Vec::new(), vec![40; STRIP_FRAMES])
         }
     });
-    let doc = Doc::from_frames(ctx, rgba, delays);
+    let doc = Doc::from_frames(ctx, rgba, hi, delays);
     let (frames, delays) = (doc.tex.clone(), doc.delays.clone());
     let doc = Arc::new(Mutex::new(doc));
     rest.insert(0, doc.clone());
@@ -582,13 +705,13 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 
     // ---- Canvas -------------------------------------------------------------------------
     let shown_idx = if st.preview { st.canvas.cur } else { st.selected }.min(nframes - 1);
-    let shown = &tex.frames[shown_idx];
-    // The frame is enlarged by the largest whole factor that fits (3x: 480 x 288), nearest-
-    // neighbour, so every TFT pixel is an equal sharp square (no blur, no uneven pixels).
-    let k = (CANVAS.width() / 160.0).min(CANVAS.height() / 96.0).floor().max(1.0);
-    let ir = Rect::from_center_size(CANVAS.center(), vec2(160.0 * k, 96.0 * k));
+    // The frame's sharp view copy (480 x 288) drawn 1:1 (the window runs at 1 px per point), so
+    // nothing is stretched: no blur and no blocky pixels.
+    let k = HI as f32;
+    let ir = Rect::from_center_size(CANVAS.center(), vec2(HW as f32, HH as f32));
     let ir = Rect::from_min_size(pos2(ir.min.x.round(), ir.min.y.round()), ir.size());
-    img(&p, shown, ir, None, white);
+    let shown = doc.lock().unwrap().hi_tex(&ctx, shown_idx);
+    img(&p, &shown, ir, None, white);
     // Brush / eraser strokes on the edited frame ("Sửa đổi" tab).
     if !s.frozen && !st.preview && st.tool != 0 {
         let cr = ui.interact(ir, id.with("canvas_paint"), Sense::click_and_drag());
@@ -604,9 +727,13 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                 d.snapshot(shown_idx);
             }
             let a = st.last_pt.unwrap_or(q);
+            let pen = if st.tool == 2 { 6.0 } else { 2.0 };
             if let Some(f) = d.rgba.get_mut(shown_idx) {
-                paint_line(f, a, q, c, if st.tool == 2 { 6.0 } else { 2.0 });
+                paint_line(f, 160, 96, a, q, c, pen);
             }
+            // The same stroke on the view copy, at its scale (smooth edges there).
+            let hf = d.hi_px(shown_idx);
+            paint_line(hf, HW, HH, pos2(a.x * k, a.y * k), pos2(q.x * k, q.y * k), c, pen * k);
             d.refresh(shown_idx);
             st.last_pt = Some(q);
         } else {
@@ -958,8 +1085,14 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                     let size = gditext::measure(&p, &line, &font);
                     let c = current_rgb(&st);
                     d.snapshot(n);
-                    let drawn = gditext::draw_into(&mut d.rgba[n], 160, 96, &line, &font, Color32::from_rgb(c[0], c[1], c[2]), ((160.0 - size.x) / 2.0).round(), ((96.0 - size.y) / 2.0).round());
+                    let col = Color32::from_rgb(c[0], c[1], c[2]);
+                    let drawn = gditext::draw_into(&mut d.rgba[n], 160, 96, &line, &font, col, ((160.0 - size.x) / 2.0).round(), ((96.0 - size.y) / 2.0).round());
                     if drawn {
+                        // The same text on the view copy at its scale, so it is sharp there.
+                        let hfont = theme::regular((st.font_size as usize * HI) as f32);
+                        let hsize = gditext::measure(&p, &line, &hfont);
+                        let hf = d.hi_px(n);
+                        gditext::draw_into(hf, HW, HH, &line, &hfont, col, ((HW as f32 - hsize.x) / 2.0).round(), ((HH as f32 - hsize.y) / 2.0).round());
                         d.refresh(n);
                         st.text.clear();
                     } else {
@@ -969,8 +1102,9 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
             }
             Edit::NewFrame | Edit::CopyPrev => {
                 if !d.rgba.is_empty() && d.rgba.len() < ek375::lcd::MAX_FRAMES {
-                    let (px, delay) = if e == Edit::NewFrame { (ek375::lcd::fit_frame(&[], 0, 0), d.delays[n]) } else { (d.rgba[n].clone(), d.delays[n]) };
-                    d.insert(&ctx, n + 1, px, delay);
+                    let delay = d.delays[n];
+                    let (px, hi) = if e == Edit::NewFrame { (black_rgba(160, 96), Some(black_rgba(HW, HH))) } else { (d.rgba[n].clone(), d.hi[n].clone()) };
+                    d.insert(&ctx, n + 1, px, hi, delay);
                     st.selected = n + 1;
                     st.canvas = Playhead { cur: st.selected, next_at: 0.0 };
                     st.edit_delay = None;
@@ -981,21 +1115,21 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                 }
             }
             Edit::Undo => {
-                if let Some((i, px)) = d.undo.pop() {
+                if let Some((i, px, hi)) = d.undo.pop() {
                     if i < d.rgba.len() {
                         d.rgba[i] = px;
+                        if hi.is_none() {
+                            d.htex[i] = None;
+                        }
+                        d.hi[i] = hi;
                         d.refresh(i);
                     }
                 }
             }
             Edit::Delete => {
                 if d.rgba.len() > 1 {
-                    d.rgba.remove(n);
-                    d.delays.remove(n);
-                    let _ = d.tex.remove(n);
-                    // Indices shifted: the history no longer applies.
-                    d.undo.clear();
-                    d.dirty = true;
+                    // Indices shift: the history no longer applies (cleared by `remove`).
+                    d.remove(n);
                     st.selected = n.min(d.rgba.len() - 1);
                     st.canvas = Playhead { cur: st.selected, next_at: 0.0 };
                     st.thumb = Playhead::default();
@@ -1008,8 +1142,8 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     // ---- Actions (file dialogs and uploads run here, after all widgets) ------------------------
     let mut say = |st: &mut State, t: String| st.msg = Some((t, now));
     // A new card at the end of the list, selected.
-    let add_doc = |st: &mut State, rgba: Vec<Vec<u8>>, delays: Vec<u32>| {
-        let mut d = Doc::from_frames(&ctx, rgba, delays);
+    let add_doc = |st: &mut State, rgba: Vec<Vec<u8>>, hi: Vec<Option<Vec<u8>>>, delays: Vec<u32>| {
+        let mut d = Doc::from_frames(&ctx, rgba, hi, delays);
         d.dirty = true;
         let mut l = lib.lock().unwrap();
         l.push(Arc::new(Mutex::new(d)));
@@ -1027,10 +1161,10 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         let (mut ok, mut frames, mut bad) = (0, 0, Vec::new());
         for path in paths {
             match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| import_bytes(&b)) {
-                Ok((rgba, delays)) => {
+                Ok((rgba, hi, delays)) => {
                     ok += 1;
                     frames += rgba.len();
-                    add_doc(st, rgba, delays);
+                    add_doc(st, rgba, hi, delays);
                 }
                 Err(e) => bad.push(format!("{}: {e}", path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
             }
@@ -1052,7 +1186,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         match a {
             Act::New => {
                 let b = Doc::black(&ctx);
-                add_doc(&mut st, b.rgba, b.delays);
+                add_doc(&mut st, b.rgba, b.hi, b.delays);
                 say(&mut st, "Đã tạo ảnh động mới".into());
             }
             Act::Import => {
@@ -1097,7 +1231,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                     rfd::FileDialog::new().add_filter("GIF", &["gif"]).set_file_name("animation.gif").save_file()
                 };
                 if let Some(path) = target {
-                    let res = encode_gif(&doc.lock().unwrap()).and_then(|bytes| {
+                    let res = encode_gif(&mut doc.lock().unwrap(), false).and_then(|bytes| {
                         if let Some(dir) = path.parent() {
                             let _ = std::fs::create_dir_all(dir);
                         }
@@ -1217,6 +1351,22 @@ mod tests {
         // Delete the selected frame.
         click(&ctx, &mut shared, pos2(898.0, 697.5));
         assert_eq!(doc().lock().unwrap().rgba.len(), count - 1);
+    }
+
+    #[test]
+    fn a_large_picture_keeps_its_detail_in_the_view_copy() {
+        // 480 x 288 with 1 px black / white columns: the view copy is the picture itself (sharp),
+        // the keyboard frame is its 3x3 average.
+        let img = image::RgbaImage::from_fn(480, 288, |x, _| if x % 2 == 0 { image::Rgba([255, 255, 255, 255]) } else { image::Rgba([0, 0, 0, 255]) });
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let (rgba, hi, _) = import_bytes(&png).unwrap();
+        let hi = hi[0].as_ref().expect("view copy kept");
+        assert_eq!(hi.as_slice(), img.as_raw().as_slice());
+        assert_eq!(rgba[0].len(), 160 * 96 * 4);
+        // A 160 x 96 frame stays exactly as it is for the keyboard.
+        let small: Vec<u8> = (0..160 * 96).flat_map(|_| [7, 7, 7, 255]).collect();
+        assert_eq!(fit_both(&small, 160, 96).0[..3], [7, 7, 7]);
     }
 
     #[test]
