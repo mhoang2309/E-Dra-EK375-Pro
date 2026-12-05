@@ -1,4 +1,5 @@
-﻿pub mod device;
+pub mod customfx;
+pub mod device;
 #[cfg(feature = "hid")]
 pub mod hid;
 pub mod keymap;
