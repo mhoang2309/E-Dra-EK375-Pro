@@ -11,7 +11,7 @@
 //!   ek375-ui --lang 1033                       start in another language (LCID)
 //!   ek375-ui --screenshot <screen> <out.png>   render one screen headlessly to a
 //!                                              1200x720 PNG and exit (see ui/tools/diff.py)
-//! `<screen>` is `splash` or one of 02_customkey, 03_macro, 04_light, 05_lcd,
+//! `<screen>` is `splash`, `splash-offline` (start screen without a keyboard) or one of 02_customkey, 03_macro, 04_light, 05_lcd,
 //! 06_customlightmode, 07_customlight, 08_music, 09_settings (a bare name or
 //! number prefix such as `customkey` / `02` also works).
 // Release builds are a GUI app: no console window opens when it is started from
@@ -40,6 +40,8 @@ use std::path::PathBuf;
 #[derive(Clone, Copy)]
 enum View {
     Splash,
+    /// Start screen as shown without a keyboard (black-and-white render).
+    SplashOffline,
     Screen(Screen),
 }
 
@@ -163,12 +165,20 @@ impl eframe::App for App {
             strings::set_language(langs[(cur + 1) % langs.len()].0);
             prefs::set_language(strings::language());
         }
+        // Like the original, the editing screens need the keyboard: without it the app stays on
+        // the start screen (pulling the cable returns there). Without the device service
+        // (`--no-device`, screenshots) the screens stay reachable.
+        let offline_shot = matches!(self.shot.as_ref().map(|s| s.view), Some(View::SplashOffline));
+        let connected = !offline_shot && (self.live.is_none() || live::status().map_or(true, |s| s.connected));
+        if !connected {
+            self.started = false;
+        }
         let mut nav = None;
         egui::CentralPanel::default().frame(Frame::none().fill(Color32::BLACK)).show(ctx, |ui| {
             if self.started {
                 nav = chrome::main_view(ui, &self.shared, self.screen);
                 screens::show(self.screen, ui, &mut self.shared);
-            } else if screens::splash::show(ui, &mut self.shared) {
+            } else if screens::splash::show(ui, &mut self.shared, connected) {
                 self.started = true;
                 self.screen = Screen::CustomKey;
             }
@@ -187,6 +197,9 @@ impl eframe::App for App {
 
 fn parse_view(name: &str) -> Option<View> {
     let n = name.to_ascii_lowercase();
+    if n == "splash-offline" {
+        return Some(View::SplashOffline);
+    }
     if n == "splash" || n.starts_with("00") {
         return Some(View::Splash);
     }

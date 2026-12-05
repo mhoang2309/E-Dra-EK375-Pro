@@ -55,6 +55,8 @@ pub struct Assets {
     pub logo_small: TextureHandle,
     /// 1000x400 start-screen keyboard render at (100,190).
     pub device: TextureHandle,
+    /// The same render in black and white: start screen while no keyboard is connected.
+    pub device_gray: TextureHandle,
     /// 800x300 keyboard render of the editing screens at (345,120).
     pub keyboard: TextureHandle,
     /// Rail icons: Home, Custom Key, Macro, Light, TFT, Custom Light Mode, Custom Light, Music, Settings.
@@ -114,6 +116,7 @@ impl Assets {
             logo_big: placeholder(ctx),
             logo_small: placeholder(ctx),
             device: placeholder(ctx),
+            device_gray: placeholder(ctx),
             keyboard: placeholder(ctx),
             tabs: Vec::new(),
             min_small: empty_baked(ctx),
@@ -125,6 +128,16 @@ impl Assets {
         a.logo_big = a.bake(ctx, "logo", png!("logo/logo.png"), LOGO_BIG_POS);
         a.logo_small = a.bake(ctx, "logo_kb", png!("logo/logo_kb.png"), LOGO_SMALL_POS);
         a.device = a.bake(ctx, "device", png!("device/singledevice_keyboardK870T.png"), DEVICE_POS);
+        a.device_gray = {
+            let mut img = decode(png!("device/singledevice_keyboardK870T.png"));
+            for p in img.pixels_mut() {
+                let [r, g, b, _] = p.0;
+                let y = ((r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000) as u8;
+                p.0[..3].copy_from_slice(&[y, y, y]);
+            }
+            let px = blend(&a.bkg, &img, (DEVICE_POS.x as i32, DEVICE_POS.y as i32), (0, 0, img.width(), img.height()));
+            upload(ctx, "device_gray", img.width() as usize, img.height() as usize, &px)
+        };
         a.keyboard = a.bake(ctx, "keyboard", png!("keyboard/img_keyboard_k870T.png"), KEYBOARD_POS);
         let tabs: [(&str, &[u8], u32); 9] = [
             ("tab_home", png!("icon/tab_home.png"), 36),

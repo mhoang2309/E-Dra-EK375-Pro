@@ -441,6 +441,7 @@ fn run(live: Arc<Live>, ctx: egui::Context, rx: Receiver<(u64, DeviceCmd)>) {
     let (mut reads, mut window) = (0u32, Instant::now());
     let mut auto_id = u64::MAX;
     let mut last_perkey: Option<Instant> = None;
+    let mut last_presence = Instant::now();
     loop {
         // Pull everything the UI queued.
         loop {
@@ -514,6 +515,20 @@ fn run(live: Arc<Live>, ctx: egui::Context, rx: Receiver<(u64, DeviceCmd)>) {
         if !live.active.load(Ordering::Relaxed) || quiet {
             reads = 0;
             window = Instant::now();
+            // Nothing talks to the keyboard while idle, so a pulled cable would go unnoticed:
+            // check once a second that its feature interface is still there.
+            if last_presence.elapsed() >= PRESENCE_PERIOD {
+                last_presence = Instant::now();
+                if !keyboard_present() {
+                    eprintln!("device: keyboard unplugged");
+                    dev = None;
+                    live.connected.store(false, Ordering::Relaxed);
+                    KeyboardWidget::clear_key_colors();
+                    last_try = Some(Instant::now());
+                    ctx.request_repaint();
+                    continue;
+                }
+            }
             // Sleep on the queue so commands are picked up promptly.
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(c) => pending.push_back(c),
@@ -556,6 +571,15 @@ fn run(live: Arc<Live>, ctx: egui::Context, rx: Receiver<(u64, DeviceCmd)>) {
             }
         }
     }
+}
+
+/// How often an idle link checks that the cable keyboard is still plugged in.
+const PRESENCE_PERIOD: Duration = Duration::from_secs(1);
+
+/// The cable keyboard's feature interface is still enumerated (no handle is opened).
+fn keyboard_present() -> bool {
+    use ek375::hid::{list_interfaces, Target, FEATURE_INTERFACE, FEATURE_PAGE};
+    list_interfaces().iter().any(|i| i.usage_page == FEATURE_PAGE && i.interface_number == FEATURE_INTERFACE && Target::Cable.matches(&i.product))
 }
 
 #[cfg(test)]
