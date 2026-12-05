@@ -290,8 +290,16 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 
     // Left column.
     gditext::text(&p, pos2(83.0_f32, 114.0_f32), Align2::LEFT_CENTER, kb(400), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
-    let langs = vec!["VIT".to_owned(), "ENG".to_owned(), "CHT".to_owned(), "CHS".to_owned()];
-    dropdown(ui, rect(80.0_f32, 130.0_f32, 200.0_f32, 30.0_f32), "language", &langs);
+    // Language: Vietnamese / English; a pick switches the UI at once and is remembered.
+    let langs: Vec<String> = crate::strings::LANGUAGES.iter().map(|l| l.1.to_owned()).collect();
+    let cur = crate::strings::LANGUAGES.iter().position(|l| l.0 == crate::strings::language()).unwrap_or(0);
+    remember(ui, "language", cur);
+    let picked = dropdown(ui, rect(80.0_f32, 130.0_f32, 200.0_f32, 30.0_f32), "language", &langs);
+    if picked != cur && !s.frozen {
+        let lcid = crate::strings::LANGUAGES[picked].0;
+        crate::strings::set_language(lcid);
+        crate::prefs::set_language(lcid);
+    }
 
     gditext::text(&p, pos2(83.0_f32, 194.0_f32), Align2::LEFT_CENTER, &kb(402), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
     let times = vec!["1".to_owned(), "2".to_owned(), "3".to_owned(), "4".to_owned(), "5".to_owned()];
@@ -299,12 +307,13 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 
     checkbox(ui, rect(80.0_f32, 356.0_f32, 18.0_f32, 18.0_f32), "autostart", false);
     let p = ui.painter().clone();
-    gditext::text(&p, pos2(109.0_f32, 364.0_f32), Align2::LEFT_CENTER, &kb(401), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
+    // Kept inside the left panel (ends at x = 288).
+    gditext::text_fit(&p, pos2(109.0_f32, 364.0_f32), Align2::LEFT_CENTER, &kb(401), theme::semibold(16.0_f32), 288.0_f32 - 109.0_f32 - 4.0_f32, Color32::WHITE, gditext::panel());
 
     p.rect_filled(rect(82.0_f32, 392.0_f32, 196.0_f32, 26.0_f32), 3.0_f32, BTN);
-    gditext::text(&p, pos2(180.5_f32, 404.0_f32), Align2::CENTER_CENTER, kb(410), theme::semibold(16.0_f32), Color32::WHITE, Backdrop::flat(BTN));
+    gditext::text_fit(&p, pos2(180.5_f32, 404.0_f32), Align2::CENTER_CENTER, kb(410), theme::semibold(16.0_f32), 188.0_f32, Color32::WHITE, Backdrop::flat(BTN));
     p.rect_filled(rect(82.0_f32, 432.0_f32, 196.0_f32, 26.0_f32), 3.0_f32, BTN);
-    gditext::text(&p, pos2(179.5_f32, 444.0_f32), Align2::CENTER_CENTER, kb(411), theme::semibold(16.0_f32), Color32::WHITE, Backdrop::flat(BTN));
+    gditext::text_fit(&p, pos2(179.5_f32, 444.0_f32), Align2::CENTER_CENTER, kb(411), theme::semibold(16.0_f32), 188.0_f32, Color32::WHITE, Backdrop::flat(BTN));
 
     // Safety switch (empty space under the reset buttons). Off = dry-run: nothing reaches the
     // keyboard. Hidden in screenshot mode, so the reference renders are unchanged.
@@ -327,18 +336,22 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 
     // Bottom panel with the four toggle rows (first one on by default).
     s.tint(&p, rect(300.0_f32, 430.0_f32, 890.0_f32, 289.0_f32), PANEL_ALPHA);
+    let vi = crate::strings::language() == crate::strings::VIETNAMESE;
     let rows = [
         (kb(420), 504.0_f32, true),
         ("Alt + Tab".to_owned(), 539.0_f32, false),
         ("Alt + F4".to_owned(), 574.0_f32, false),
-        ("Windows Key".to_owned(), 609.0_f32, false),
+        (if vi { "Phím Windows" } else { "Windows Key" }.to_owned(), 609.0_f32, false),
     ];
     let mut row_on = [false; 4];
     for (i, (label, y, default)) in rows.into_iter().enumerate() {
         row_on[i] = checkbox(ui, rect(510.0_f32, y - 8.0_f32, 18.0_f32, 18.0_f32), &format!("row{i}"), default);
         let p = ui.painter().clone();
-        gditext::text(&p, pos2(363.0_f32, y), Align2::LEFT_CENTER, label, theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
-        gditext::text(&p, pos2(539.0_f32, y), Align2::LEFT_CENTER, kb(120), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
+        gditext::text_fit(&p, pos2(363.0_f32, y), Align2::LEFT_CENTER, label, theme::semibold(16.0_f32), 510.0_f32 - 363.0_f32 - 8.0_f32, Color32::WHITE, gditext::panel());
+        // The box turns game mode on, and turns the three key combinations off (the vendor's
+        // "Đã tắt" = "is off" read as the state, not as what the box does).
+        let what = if i == 0 { if vi { "Bật" } else { "Enable" }.to_owned() } else { kb(120) };
+        gditext::text(&p, pos2(539.0_f32, y), Align2::LEFT_CENTER, what, theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
     }
 
     // Device sync: rows are game mode / Alt+Tab / Alt+F4 / Windows key (original control order

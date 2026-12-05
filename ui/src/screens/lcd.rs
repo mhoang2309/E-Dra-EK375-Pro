@@ -186,8 +186,8 @@ impl Doc {
         self.rgba.remove(at);
         self.hi.remove(at);
         self.delays.remove(at);
-        self.tex.remove(at);
-        self.htex.remove(at);
+        let _ = self.tex.remove(at);
+        let _ = self.htex.remove(at);
         self.undo.clear();
         self.dirty = true;
     }
@@ -900,10 +900,13 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     text(&p, pos2(313.0, 697.0), Align2::LEFT_CENTER, &kb(810), theme::semibold(16.0), white, Backdrop::Panel(BAR_ALPHA));
     let input = Rect::from_min_max(pos2(390.0, 685.0), pos2(593.0, 710.0));
     p.rect_filled(input, Rounding::same(3.0), Color32::from_gray(48));
+    // Hint 811 sized to the box (the original cut it mid-word).
+    let (hint_font, hint_cut) = gditext::fit(&p, &kb(811), theme::regular(16.0), input.width() - 38.0);
+    let hint = hint_cut.unwrap_or_else(|| kb(811));
     let te = ui.put(
         Rect::from_min_max(input.min + vec2(4.0, 0.0), input.max - vec2(30.0, 0.0)),
         egui::TextEdit::singleline(&mut st.text)
-            .hint_text(egui::RichText::new("Nhấn Enter để xác …").size(16.0).color(Color32::from_gray(0x80)))
+            .hint_text(egui::RichText::new(hint).size(hint_font.size).color(Color32::from_gray(0x80)))
             .frame(false)
             .font(theme::regular(16.0))
             .vertical_align(egui::Align::Center),
@@ -1323,7 +1326,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     }
     if let Some((m, t)) = st.msg.clone() {
         if !s.frozen && now - t < 4.0 {
-            text(&p, CANVAS.min + vec2(10.0, 12.0), Align2::LEFT_TOP, &m, theme::regular(14.0), Color32::from_gray(0xD0), Backdrop::Flat([0, 0, 0]));
+            gditext::text_fit(&p, CANVAS.min + vec2(10.0, 12.0), Align2::LEFT_TOP, &m, theme::regular(14.0), CANVAS.width() - 20.0, Color32::from_gray(0xD0), Backdrop::Flat([0, 0, 0]));
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         } else {
             st.msg = None;

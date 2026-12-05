@@ -15,10 +15,10 @@ pub const TITLE_H: f32 = 60.0;
 pub const RAIL_W: f32 = 71.0;
 /// Grey left panel (x 71..290, y 60..719).
 pub const PANEL: Rect = Rect { min: pos2(71.0, 60.0), max: pos2(290.0, 719.0) };
-/// Title text: left edge, vertical centre, clip right edge (the original clips long titles) and size.
+/// Title text: left edge, vertical centre, widest title and size.
 const TITLE_X: f32 = 83.0;
 const TITLE_Y: f32 = 28.5;
-const TITLE_CLIP_X: f32 = 232.0;
+const TITLE_MAX_W: f32 = 600.0;
 const TITLE_SIZE: f32 = 16.0;
 /// Hit-box height of a rail entry, centred on its icon.
 const RAIL_HIT_H: f32 = 60.0;
@@ -43,8 +43,9 @@ pub fn title_band(ui: &mut Ui, s: &Shared, title: Option<&str>) {
     let p = ui.painter().clone();
     paint_tex(&p, &s.assets.logo_small, LOGO_SMALL_POS);
     if let Some(t) = title {
-        let clip = Rect::from_min_max(pos2(TITLE_X, 0.0), pos2(TITLE_CLIP_X, TITLE_H));
-        gditext::text(&p.with_clip_rect(clip), pos2(TITLE_X, TITLE_Y), Align2::LEFT_CENTER, t, theme::semibold(TITLE_SIZE), Color32::WHITE, Backdrop::Bkg);
+        // The original clips long titles mid-letter; we keep the whole title (cut with "…" only
+        // past the drag area).
+        gditext::text_fit(&p, pos2(TITLE_X, TITLE_Y), Align2::LEFT_CENTER, t, theme::semibold(TITLE_SIZE), TITLE_MAX_W, Color32::WHITE, Backdrop::Bkg);
     }
     // Drag area first so the buttons on top take precedence.
     let drag = ui.interact(Rect::from_min_max(pos2(290.0, 0.0), pos2(1120.0, TITLE_H)), ui.id().with("drag"), Sense::click_and_drag());

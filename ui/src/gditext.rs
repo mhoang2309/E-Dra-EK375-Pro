@@ -19,6 +19,38 @@ pub fn text(painter: &Painter, pos: Pos2, align: Align2, text: impl AsRef<str>, 
     imp::text(painter, pos, align, text.as_ref(), font, color, bd)
 }
 
+/// [`text`] kept inside `max_w` pixels: the font shrinks by up to 15 % (never below 9 px), and a
+/// text still too wide is cut with "…". Returns the covered rect and whether it had to be cut.
+#[allow(clippy::too_many_arguments)]
+pub fn text_fit(painter: &Painter, pos: Pos2, align: Align2, s: impl AsRef<str>, font: FontId, max_w: f32, color: Color32, bd: Backdrop) -> (Rect, bool) {
+    let s = s.as_ref();
+    let (f, cut) = fit(painter, s, font, max_w);
+    let shown = cut.as_deref().unwrap_or(s);
+    (text(painter, pos, align, shown, f, color, bd), cut.is_some())
+}
+
+/// Font and (when it must be cut) shortened text that make `s` fit `max_w` (see [`text_fit`]).
+pub fn fit(painter: &Painter, s: &str, font: FontId, max_w: f32) -> (FontId, Option<String>) {
+    let mut f = font.clone();
+    let min = (font.size * 0.85).max(9.0).min(font.size);
+    while f.size > min && measure(painter, s, &f).x > max_w {
+        f.size -= 0.5;
+    }
+    if measure(painter, s, &f).x <= max_w {
+        return (f, None);
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut n = chars.len();
+    while n > 0 {
+        n -= 1;
+        let t: String = chars[..n].iter().collect::<String>().trim_end().to_owned() + "…";
+        if measure(painter, &t, &f).x <= max_w {
+            return (f, Some(t));
+        }
+    }
+    (f, Some("…".to_owned()))
+}
+
 /// Advance width/height of `text` in pixels.
 pub fn measure(painter: &Painter, text: &str, font: &FontId) -> Vec2 {
     let mut font = font.clone();

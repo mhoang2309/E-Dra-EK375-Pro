@@ -31,17 +31,16 @@ thread_local! {
     static ICONS: RefCell<Vec<Baked>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Left edge of the fixed-delay value box (the original's 455 left no room for the label).
+const FIELD_X: f32 = 480.0_f32;
+
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
 }
 
-/// Text shrunk (never below 8 px) until it fits `max_w`, so it stays inside its label box.
+/// Text kept inside `max_w` (slightly smaller font, then "…"), so it stays inside its label box.
 fn fit_text(p: &Painter, pos: Pos2, align: Align2, s: &str, max_w: f32, size: f32, col: Color32, bd: Backdrop) {
-    let mut size = size;
-    while false && size > 8.0_f32 && gditext::measure(p, s, &theme::semibold(size)).x > max_w {
-        size -= 0.5_f32;
-    }
-    gditext::text(p, pos, align, s, theme::semibold(size), col, bd);
+    gditext::text_fit(p, pos, align, s, theme::semibold(size), max_w, col, bd);
 }
 
 fn text(p: &Painter, pos: Pos2, align: Align2, s: &str, font: FontId, col: Color32, bd: Backdrop) {
@@ -50,7 +49,7 @@ fn text(p: &Painter, pos: Pos2, align: Align2, s: &str, font: FontId, col: Color
 
 fn button(p: &Painter, r: Rect, label: &str, fill: Color32, col: Color32, dx: f32) {
     p.rect_filled(r, 0.0_f32, fill);
-    text(p, r.center() + vec2(dx, -1.0_f32), Align2::CENTER_CENTER, label, theme::semibold(16.0_f32), col, Backdrop::flat(fill));
+    gditext::text_fit(p, r.center() + vec2(dx, -1.0_f32), Align2::CENTER_CENTER, label, theme::semibold(16.0_f32), r.width() - 8.0_f32, col, Backdrop::flat(fill));
 }
 
 fn remembered<T: Clone + Send + Sync + 'static>(ui: &Ui, key: &str, default: T) -> T {
@@ -304,7 +303,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         }
         let p = ui.painter().clone();
         radio(&p, c, i == mode, true);
-        fit_text(&p, pos2(c.x + 20.0_f32, 200.0_f32), Align2::LEFT_CENTER, &kb(*label), 88.0_f32, 13.0_f32, TXT_ON, Backdrop::Bkg);
+        fit_text(&p, pos2(c.x + 20.0_f32, 200.0_f32), Align2::LEFT_CENTER, &kb(*label), 92.0_f32, 13.0_f32, TXT_ON, Backdrop::Bkg);
     }
 
     // Macro text input: key name (keyboard), nothing (mouse) or milliseconds (delay).
@@ -367,7 +366,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         if let (Some(src), Some(slot)) = (st.cur().cloned(), hook::free_slot(&st.macros)) {
             let mut c = src;
             c.slot = slot;
-            c.name = format!("{} (copy)", c.name);
+            c.name = format!("{} (bản sao)", c.name);
             hook::save(&c);
             st.reload(Some(slot), &mut delay_text);
         }
@@ -400,16 +399,18 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
             }
         }
         radio(&p, c, i == st.delay_mode, have);
-        fit_text(&p, pos2(379.0_f32, *y), Align2::LEFT_CENTER, &kb(*label), 70.0_f32, 16.0_f32, if have { Color32::WHITE } else { TXT_OFF }, Backdrop::Bkg);
+        // The fixed-delay label stops before its value box; the other two may use the row.
+        let max_w = if i == 2 { FIELD_X - 379.0_f32 - 8.0_f32 } else { 300.0_f32 };
+        fit_text(&p, pos2(379.0_f32, *y), Align2::LEFT_CENTER, &kb(*label), max_w, 16.0_f32, if have { Color32::WHITE } else { TXT_OFF }, Backdrop::Bkg);
     }
-    p.rect_stroke(rect(455.5_f32, 610.5_f32, 99.0_f32, 29.0_f32), 0.0_f32, Stroke::new(1.0_f32, Color32::from_gray(210)));
+    p.rect_stroke(rect(FIELD_X + 0.5_f32, 610.5_f32, 99.0_f32, 29.0_f32), 0.0_f32, Stroke::new(1.0_f32, Color32::from_gray(210)));
     ui.put(
-        rect(460.0_f32, 610.0_f32, 92.0_f32, 30.0_f32),
+        rect(FIELD_X + 5.0_f32, 610.0_f32, 92.0_f32, 30.0_f32),
         egui::TextEdit::singleline(&mut delay_text).frame(false).text_color(Color32::BLACK),
     );
     remember(ui, "delay", delay_text.clone());
     let p = ui.painter().clone();
-    text(&p, pos2(563.0_f32, 624.0_f32), Align2::LEFT_CENTER, &kb(520), theme::semibold(16.0_f32), Color32::WHITE, Backdrop::Bkg);
+    text(&p, pos2(FIELD_X + 108.0_f32, 624.0_f32), Align2::LEFT_CENTER, &kb(520), theme::semibold(16.0_f32), Color32::WHITE, Backdrop::Bkg);
 
     // Record / stop recording.
     let recording = st.rec.is_some();

@@ -95,8 +95,11 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     }
     let mut toggled = false;
     if !st.touched || LIST_MODES[st.mode] == 7 {
-        gditext::text(&p, pos2(583.0, 455.0), Align2::LEFT_CENTER, &kb(260), theme::semibold(15.0), Color32::WHITE, bd);
-        let sw = pos2(670.0, 440.0);
+        let lw = gditext::text(&p, pos2(583.0, 455.0), Align2::LEFT_CENTER, &kb(260), theme::semibold(15.0), Color32::WHITE, bd).width();
+        // The switch follows the label (the original's x = 670 cut "màu ngẫu nhiên" off).
+        let sw = pos2((583.0 + lw + 8.0).max(670.0).round(), 440.0);
+        #[cfg(test)]
+        tests::SWITCH_AT.with(|c| c.set(sw + vec2(22.0, 13.0)));
         let r = ui.interact(Rect::from_min_size(sw, vec2(44.0, 26.0)), id.with("random"), Sense::click());
         if r.clicked() {
             st.random = !st.random;
@@ -191,6 +194,11 @@ mod tests {
     use super::*;
     use eframe::egui::{self, Event, PointerButton, Pos2, RawInput};
 
+    thread_local! {
+        /// Centre of the random-colour switch as last drawn (it follows its label).
+        pub static SWITCH_AT: std::cell::Cell<Pos2> = const { std::cell::Cell::new(Pos2::ZERO) };
+    }
+
     fn frame(ctx: &egui::Context, shared: &mut Shared, events: Vec<Event>) {
         let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0))), events, ..Default::default() };
         let _ = ctx.run(input, |ctx| {
@@ -238,7 +246,7 @@ mod tests {
         // Spectrum: switch hidden, clicking its spot does nothing.
         click(&ctx, &mut shared, pos2(150.0, 390.0 + 5.0 * 30.0 + 15.0));
         assert!(state(&ctx).random);
-        click(&ctx, &mut shared, pos2(690.0, 452.0));
+        click(&ctx, &mut shared, SWITCH_AT.with(|c| c.get()));
         assert!(state(&ctx).random);
         // Breath (row 4): switch on, keys take the column colours.
         click(&ctx, &mut shared, pos2(150.0, 390.0 + 4.0 * 30.0 + 15.0));
@@ -249,7 +257,7 @@ mod tests {
         let esc = st.fx.keys[0].rgb;
         assert_eq!(esc, [0, 190, 94]);
         // Switch off: the flag goes off on the selected breath keys.
-        click(&ctx, &mut shared, pos2(690.0, 452.0));
+        click(&ctx, &mut shared, SWITCH_AT.with(|c| c.get()));
         let st = state(&ctx);
         assert!(!st.random && st.fx.keys.iter().all(|k| !k.random));
         // Never painted: they take the colour panel's colour (red) instead of the column colours.

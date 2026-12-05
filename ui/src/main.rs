@@ -22,6 +22,8 @@
 mod assets;
 mod chrome;
 mod gditext;
+#[cfg(test)]
+mod layout_tests;
 mod live;
 mod prefs;
 mod screens;
@@ -159,6 +161,7 @@ impl eframe::App for App {
             let langs = strings::LANGUAGES;
             let cur = langs.iter().position(|&(id, _)| id == strings::language()).unwrap_or(0);
             strings::set_language(langs[(cur + 1) % langs.len()].0);
+            prefs::set_language(strings::language());
         }
         let mut nav = None;
         egui::CentralPanel::default().frame(Frame::none().fill(Color32::BLACK)).show(ctx, |ui| {
@@ -277,11 +280,13 @@ fn main() -> eframe::Result<()> {
     let mut shot = None;
     let mut live_hz: Option<u32> = None;
     let mut no_device = false;
+    let mut lang_arg = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--lang" if i + 1 < args.len() => {
                 strings::set_language(args[i + 1].parse().unwrap_or(strings::VIETNAMESE));
+                lang_arg = true;
                 i += 1;
             }
             "--screenshot" if i + 2 < args.len() => {
@@ -305,8 +310,16 @@ fn main() -> eframe::Result<()> {
         }
         i += 1;
     }
+    // The saved language (screen 09), unless given on the command line; screenshots stay in the
+    // reference language.
+    if !lang_arg && shot.is_none() {
+        if let Some(l) = prefs::language() {
+            strings::set_language(l);
+        }
+    }
+    // The single-instance name must not depend on the language.
     #[cfg(windows)]
-    if shot.is_none() && !single_instance::claim(&strings::app_title()) {
+    if shot.is_none() && !single_instance::claim("Phần mềm quản lý bàn phím") {
         return Ok(());
     }
     let mut viewport = egui::ViewportBuilder::default()

@@ -143,8 +143,9 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 
     // Random colour label + switch.
     if eff.uses_color() {
-        gditext::text(&p, pos2(583.0, 474.0), Align2::LEFT_CENTER, kb(260), theme::semibold(16.0), Color32::WHITE, bd);
-        let sw_pos = pos2(701.0, 462.0);
+        let lw = gditext::text(&p, pos2(583.0, 474.0), Align2::LEFT_CENTER, kb(260), theme::semibold(16.0), Color32::WHITE, bd).width();
+        // The switch follows the label (the original's x = 701 covered the end of it).
+        let sw_pos = pos2((583.0 + lw + 8.0).max(701.0).round(), 462.0);
         let r = ui.interact(Rect::from_min_size(sw_pos, vec2(44.0, 26.0)), id.with("random"), Sense::click());
         if r.clicked() {
             row.random = !row.random;
@@ -156,12 +157,12 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 
     // Brightness / speed (0..=5).
     if eff.uses_brightness() {
-        gditext::text(&p, pos2(903.0, 469.0), Align2::LEFT_CENTER, kb(262), theme::semibold(16.0), Color32::WHITE, bd);
+        gditext::text_fit(&p, pos2(903.0, 469.0), Align2::LEFT_CENTER, kb(262), theme::semibold(16.0), 280.0, Color32::WHITE, bd);
         slider::show(ui, s, id.with("bright"), 903.0, 489.0, 213.0, 199.0, 0.0, 5.0, &mut row.brightness, bd);
         gditext::text(&p, pos2(1010.0, 509.0), Align2::CENTER_CENTER, format!("{}", row.brightness as i32), theme::semibold(16.0), Color32::WHITE, bd);
     }
     if eff.uses_speed() {
-        gditext::text(&p, pos2(903.0, 529.0), Align2::LEFT_CENTER, kb(263), theme::semibold(16.0), Color32::WHITE, bd);
+        gditext::text_fit(&p, pos2(903.0, 529.0), Align2::LEFT_CENTER, kb(263), theme::semibold(16.0), 280.0, Color32::WHITE, bd);
         slider::show(ui, s, id.with("speed"), 903.0, 549.0, 213.0, 199.0, 0.0, 5.0, &mut row.speed, bd);
         gditext::text(&p, pos2(1010.0, 569.0), Align2::CENTER_CENTER, format!("{}", row.speed as i32), theme::semibold(16.0), Color32::WHITE, bd);
     }
