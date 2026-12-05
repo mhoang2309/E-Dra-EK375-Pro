@@ -39,7 +39,13 @@ fn ring(ui: &Ui, body: Color32) -> eframe::egui::TextureHandle {
 /// List of `items` with rows at `origin + i*30`, `width` wide. `body` is the colour behind the
 /// unselected rows (for the radio sprite's soft edge). Returns true when the selection changed.
 pub fn list(ui: &mut Ui, s: &Shared, id: Id, origin: Pos2, width: f32, items: &[String], selected: &mut usize, body: Color32) -> bool {
-    let mut changed = false;
+    let before = *selected;
+    list_click(ui, s, id, origin, width, items, selected, body).map_or(false, |i| i != before)
+}
+
+/// [`list`], returning the row clicked this frame (also when it was already selected).
+pub fn list_click(ui: &mut Ui, s: &Shared, id: Id, origin: Pos2, width: f32, items: &[String], selected: &mut usize, body: Color32) -> Option<usize> {
+    let mut clicked = None;
     for (i, label) in items.iter().enumerate() {
         let r = Rect::from_min_size(pos2(origin.x, origin.y + i as f32 * ROW_H), vec2(width, ROW_H));
         let resp = ui.interact(r, id.with(i), Sense::click());
@@ -59,12 +65,12 @@ pub fn list(ui: &mut Ui, s: &Shared, id: Id, origin: Pos2, width: f32, items: &[
         }
         let bd = Backdrop::flat(if sel { ACCENT } else { body });
         crate::gditext::text(ui.painter(), pos2(r.min.x + 51.0, r.center().y - 1.0), Align2::LEFT_CENTER, label, theme::semibold(16.0), Color32::WHITE, bd);
-        if resp.clicked() && !sel {
+        if resp.clicked() {
             *selected = i;
-            changed = true;
+            clicked = Some(i);
         }
     }
-    changed
+    clicked
 }
 
 /// Horizontal group: radio circle (18px) centred at `centers[i]`, label centred `label_dy`

@@ -26,8 +26,14 @@ pub(crate) struct Common {
     show: bool,
     checks: [bool; 3],
     kind: Kind,
-    sel: [bool; KEY_COUNT],
-    colors: KeyColors,
+    pub(crate) sel: [bool; KEY_COUNT],
+    pub(crate) colors: KeyColors,
+    /// Screen 07: the effect frame shown on the render and sent instead of `colors`.
+    pub(crate) shown: Option<KeyColors>,
+    /// Set when the colour panel painted the selected keys (cleared by screen 07).
+    pub(crate) painted: bool,
+    /// Set by the Reset button (cleared by screen 07).
+    pub(crate) reset: bool,
     profiles: Vec<String>,
     cur: Option<usize>,
     rename: Option<String>,
@@ -44,6 +50,9 @@ impl Common {
             kind,
             sel: [false; KEY_COUNT],
             colors: [None; KEY_COUNT],
+            shown: None,
+            painted: false,
+            reset: false,
             profiles: Vec::new(),
             cur: None,
             rename: None,
@@ -60,7 +69,7 @@ impl Common {
 
     /// The request this screen's state turns into (what Apply / live painting submit).
     pub(crate) fn request(&self, action: Action) -> Request {
-        Request { kind: self.kind, action, colors: self.colors }
+        Request { kind: self.kind, action, colors: self.shown.unwrap_or(self.colors) }
     }
 
     fn group(&self, i: usize) -> impl Fn(usize) -> bool {
@@ -96,8 +105,9 @@ pub(crate) fn canvas(ui: &mut Ui, s: &Shared, st: &mut Common, view: &KeyboardVi
             st.sync_checks();
         }
     }
-    if st.colors.iter().any(|c| c.is_some()) {
-        let cols: Vec<[u8; 3]> = st.colors.iter().map(|c| c.unwrap_or([0, 0, 0])).collect();
+    let shown = st.shown.unwrap_or(st.colors);
+    if shown.iter().any(|c| c.is_some()) {
+        let cols: Vec<[u8; 3]> = shown.iter().map(|c| c.unwrap_or([0, 0, 0])).collect();
         key_colors::paint_colors(ui, s, &cols);
     } else {
         key_colors::paint(ui, s, key_colors::Legend::Grey(0));
@@ -338,6 +348,7 @@ pub(crate) fn editor(ui: &mut Ui, s: &mut Shared, id: Id, st: &mut Common, butto
         for k in (0..KEY_COUNT).filter(|&k| st.sel[k]) {
             st.colors[k] = Some(st.rgb);
         }
+        st.painted = true;
     }
 
     // Reset / Apply.
@@ -352,6 +363,8 @@ pub(crate) fn editor(ui: &mut Ui, s: &mut Shared, id: Id, st: &mut Common, butto
             if i == 0 {
                 st.colors = [None; KEY_COUNT];
                 st.sel = [false; KEY_COUNT];
+                st.reset = true;
+                st.shown = None;
                 st.sync_checks();
                 st.save_current();
                 device_hook_perkey::submit(&st.request(Action::Reset));
@@ -362,12 +375,10 @@ pub(crate) fn editor(ui: &mut Ui, s: &mut Shared, id: Id, st: &mut Common, butto
         }
     }
 
-    // Painting changed the table: keep the profile file current; screen 07 also uploads live.
+    // Painting changed the table: keep the profile file current (screen 07 streams its effect
+    // frames itself).
     if st.colors != before {
         st.save_current();
-        if st.kind == Kind::PerKey {
-            device_hook_perkey::submit(&st.request(Action::Live));
-        }
     }
     rename_window(ui.ctx(), st);
 }
