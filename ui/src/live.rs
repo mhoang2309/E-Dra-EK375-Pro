@@ -1,4 +1,4 @@
-//! Device service: ONE background thread owns the connection to the cable keyboard and is the only
+﻿//! Device service: ONE background thread owns the connection to the cable keyboard and is the only
 //! code in the UI that talks HID.
 //!
 //! * Connection: finds the cable keyboard by product string (`HidTransport::open`, never the 2.4G
@@ -646,7 +646,8 @@ mod tests {
         assert_eq!(got.len(), 5);
         assert_eq!(got[0], "dry-run feature: 00 04 18 00 (+61 zero bytes)");
         assert_eq!(got[1], "dry-run feature: 00 04 13 00 00 00 00 00 00 01 (+55 zero bytes)");
-        assert!(got[2].starts_with("dry-run feature: 00 0B 00 FF 00 00 00 00 00 00 04 02 01 00 00 AA 55"));
+        // The record goes out without the verify GET (0x42D290 passes verify = 0).
+        assert!(got[2].starts_with("dry-run feature (no verify): 00 0B 00 FF 00 00 00 00 00 00 04 02 01 00 00 AA 55"));
         assert_eq!(got[3], "dry-run feature: 00 04 02 00 (+61 zero bytes)");
         assert_eq!(got[4], "dry-run feature: 00 04 F0 00 (+61 zero bytes)");
         assert!(!cmd.forces_dry_run());
@@ -679,13 +680,19 @@ mod tests {
         for s in a.iter().chain(b.iter()) {
             println!("{s}");
         }
-        assert_eq!(a.len(), 13);
+        // 0x23: 13 reports (table chunks unverified), then the 0x80 custom effect selector (5).
+        assert_eq!(a.len(), 13 + 5);
         assert_eq!(a[0], "dry-run feature: 00 04 18 00 (+61 zero bytes)");
         assert_eq!(a[1], "dry-run feature: 00 04 23 00 00 00 00 00 00 09 (+55 zero bytes)");
+        assert!(a[2..11].iter().all(|l| l.starts_with("dry-run feature (no verify): ")));
         assert_eq!(a[11], "dry-run feature: 00 04 02 00 (+61 zero bytes)");
         assert_eq!(a[12], "dry-run feature: 00 04 F0 00 (+61 zero bytes)");
+        assert_eq!(a[14], "dry-run feature: 00 04 13 00 00 00 00 00 00 01 (+55 zero bytes)");
+        assert!(a[15].starts_with("dry-run feature (no verify): 00 80 FF 00 00 00 00 00 00 00 05 05 00 00 00 AA 55"));
+        assert_eq!(a[17], "dry-run feature: 00 04 F0 00 (+61 zero bytes)");
         assert_eq!(b.len(), 10);
         assert_eq!(b[0], "dry-run feature: 00 04 20 00 00 00 00 00 00 08 (+55 zero bytes)");
+        assert!(b[1..9].iter().all(|l| l.starts_with("dry-run feature (no verify): ")));
         assert_eq!(b[9], "dry-run feature: 00 04 02 00 (+61 zero bytes)");
     }
 

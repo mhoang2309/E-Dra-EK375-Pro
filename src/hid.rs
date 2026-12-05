@@ -459,6 +459,17 @@ impl Transport for HidTransport {
         feature_write_with(self.feature_dev()?, report, FEATURE_DELAY)
     }
 
+    fn write_feature_unverified(&mut self, report: &[u8; 65], before_ms: u32, after_ms: u32) -> Result<(), TransportError> {
+        let dev = self.feature_dev()?;
+        std::thread::sleep(Duration::from_millis(before_ms as u64));
+        dev.send_feature(report)?;
+        std::thread::sleep(Duration::from_millis(after_ms as u64));
+        if trace_on() {
+            eprintln!("feature write {:02X?} (no verify)", &report[..10]);
+        }
+        Ok(())
+    }
+
     fn write_output(&mut self, report: &[u8; 4097]) -> Result<(), TransportError> {
         let dev = self
             .output

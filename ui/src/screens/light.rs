@@ -1,4 +1,4 @@
-//! Light Effect screen (reference: docs/ref-screens/04_light.png): effect list on the left,
+﻿//! Light Effect screen (reference: docs/ref-screens/04_light.png): effect list on the left,
 //! per-key colour preview on the keyboard, colour/brightness/speed/direction panel below.
 //!
 //! Like the original, every effect owns its own row of settings (`t_light_data`), and the
@@ -33,6 +33,8 @@ struct State {
     rows: Vec<Row>,
     sleep: usize,
     last_sent: Option<EffectConfig>,
+    /// Pass number of the last frame this screen was drawn (to detect a fresh tab entry).
+    last_pass: u64,
 }
 
 #[derive(Clone)]
@@ -59,7 +61,7 @@ impl State {
             .collect();
         // Initial selection of the reference screenshot: "Rolling", sleep after 1 minute.
         // Sleep time comes from the shared 0x17 record (default 1 = "1 min", also the reference).
-        Self { effect: 10, rows, sleep: crate::live::settings().sleep_light as usize, last_sent: None }
+        Self { effect: 10, rows, sleep: crate::live::settings().sleep_light as usize, last_sent: None, last_pass: 0 }
     }
 
     /// The request for the selected effect (what the original packs in `0x42D290`).
@@ -79,6 +81,14 @@ impl State {
 pub fn show(ui: &mut Ui, s: &mut Shared) {
     let id = Id::new("screen_light");
     let mut st: State = ui.ctx().data_mut(|d| d.get_temp::<State>(id)).unwrap_or_else(State::new);
+    // Entering the tab (it was not drawn last frame) re-applies the selected effect: per-key
+    // uploads on screens 06/07/08 (0x20 live, 0x23 + custom selector 0x80) leave the keyboard
+    // in a custom mode that only a 0x13 effect write leaves.
+    let pass = ui.ctx().cumulative_pass_nr();
+    if st.last_pass + 1 < pass {
+        st.last_sent = None;
+    }
+    st.last_pass = pass;
     let kbv = keyboard::show(ui, s);
     let _ = &kbv;
     let cfg = st.lighting_request();
@@ -197,8 +207,8 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     }
     let _ = ACCENT;
 
-    // Every change of the effect settings enqueues a 0x13 write in the original (task 5); the
-    // first frame counts as the tab entry.
+    // Every change of the effect settings enqueues a 0x13 write in the original (task 5); a
+    // tab entry (see above) counts as a change.
     // The hook coalesces slider drags (at most one command per 150 ms, latest value wins).
     let req = st.lighting_request();
     if st.last_sent != Some(req) {

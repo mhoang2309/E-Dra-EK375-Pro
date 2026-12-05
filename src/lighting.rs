@@ -401,10 +401,7 @@ impl CustomEffectSelector {
     }
 
     pub fn apply<T: Transport>(&self, transport: &mut T) -> Result<(), TransportError> {
-        for report in self.reports() {
-            transport.write_feature(&report)?;
-        }
-        Ok(())
+        send_sequence(transport, &self.reports())
     }
 }
 
@@ -423,13 +420,34 @@ pub fn sequence(record: &[u8; MAX_FEATURE_PAYLOAD]) -> Vec<[u8; FEATURE_REPORT_L
     out
 }
 
+/// Index of the effect record in a [`sequence`] (begin, header, **record**, commit, finalize).
+pub const RECORD_INDEX: usize = 2;
+/// `Sleep` before the unverified record write (`[this+0x850]`, ~10 ms measured).
+pub const RECORD_DELAY_MS: u32 = 10;
+
+/// Send a [`sequence`] like `0x42D290` / `0x42D7C0`: every command verified, the record with
+/// `verify = 0` (`Sleep(d)` + SetFeature, no GET). Captured from the original:
+/// `SET 04 18`/GET, `SET 04 13 ..01`/GET, `SET 0B FF 00 00 .. 01 05 03 .. AA 55` (no GET),
+/// `SET 04 02`/GET, `SET 04 F0`/GET.
+pub fn send_sequence<T: Transport + ?Sized>(
+    transport: &mut T,
+    reports: &[[u8; FEATURE_REPORT_LEN]],
+) -> Result<(), TransportError> {
+    for (i, report) in reports.iter().enumerate() {
+        if i == RECORD_INDEX {
+            transport.write_feature_unverified(report, RECORD_DELAY_MS, 0)?;
+        } else {
+            transport.write_feature(report)?;
+        }
+    }
+    Ok(())
+}
+
 fn send<T: Transport>(
     transport: &mut T,
     reports: &[[u8; FEATURE_REPORT_LEN]],
 ) -> Result<(), LightingError> {
-    for report in reports {
-        transport.write_feature(report)?;
-    }
+    send_sequence(transport, reports)?;
     Ok(())
 }
 
@@ -469,6 +487,43 @@ mod tests {
             speed: 3,
             direction: Direction::Right,
         }
+    }
+
+    /// Records which writes were verified.
+    #[derive(Default)]
+    struct Modes {
+        writes: Vec<(bool, u8, u8)>,
+    }
+
+    impl Transport for Modes {
+        fn write_feature(&mut self, r: &[u8; 65]) -> Result<(), TransportError> {
+            self.writes.push((true, r[1], r[2]));
+            Ok(())
+        }
+        fn write_feature_unverified(&mut self, r: &[u8; 65], before: u32, _: u32) -> Result<(), TransportError> {
+            assert_eq!(before, RECORD_DELAY_MS);
+            self.writes.push((false, r[1], r[2]));
+            Ok(())
+        }
+        fn write_output(&mut self, _: &[u8; 4097]) -> Result<(), TransportError> {
+            Err(TransportError::Unsupported)
+        }
+        fn read_input(&mut self) -> Result<[u8; 4], TransportError> {
+            Err(TransportError::Unsupported)
+        }
+    }
+
+    #[test]
+    fn record_is_the_only_unverified_write() {
+        // Captured from the original: startup effect = default Rolling, record sent without GET.
+        let mut t = Modes::default();
+        rolling().apply(&mut t).unwrap();
+        assert_eq!(
+            t.writes,
+            [(true, 4, 0x18), (true, 4, 0x13), (false, 0x0B, 0xFF), (true, 4, 0x02), (true, 4, 0xF0)]
+        );
+        let r = rolling().reports().unwrap();
+        assert_eq!(hex(&r[2]), "00 0B FF 00 00 00 00 00 00 01 05 03 00 00 00 AA 55");
     }
 
     #[test]

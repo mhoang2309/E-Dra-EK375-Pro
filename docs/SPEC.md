@@ -128,6 +128,27 @@ SetFeature at the HID level and did nothing. `HidTransport::write_feature` now p
 sequence above with d = 10 ms (`src/hid.rs::feature_write_with`); a command report (`04 ..`)
 whose final status is not `0x01` is an error.
 
+Writes *without* the verify GET (`Transport::write_feature_unverified`), from the arguments
+of every builder's `0x456E40` / `0x4570D0` arguments `(data, len, dev, sleep, verify)`:
+
+| Report | Original | Unverified write |
+|---|---|---|
+| `0x13` effect record (`0x42D290`) | `0x456E40(rec, 0x41, dev, [0x850], 0)` (captured: no GET) | `Sleep(10)`, SET |
+| `0x80` custom selector record (`0x42D7C0`) | `0x456E40(rec, 0x41, dev, [0x850], 0)` | `Sleep(10)`, SET |
+| `0x23` table chunks (`0x42D440`) | `0x456E40(tbl, 0x240, ..)`: bulk branch, per chunk SET + `Sleep([0x850])`, up to 10 retries | SET, `Sleep(10)` |
+| `0x20` table chunks (`0x427C40`, `0x435870`) | `0x4570D0(tbl, 0x200, dev)`: per chunk SET + `Sleep(2)`, abort after 100 ms | SET, `Sleep(2)` |
+
+All command reports (`04 18`, `04 13`, `04 23`, `04 20`, `04 02`, `04 F0`) are verified.
+`0x42D440` ends with `call 0x42D7C0`: every `0x23` upload is followed by the mode `0x80`
+selector (row of mode `0x14`, defaults colortype 0, `FF 00 00`, direction 0, 5/5).
+
+Effect list variant: `0x439C9F` picks the 20-entry list (mode = index + 1, LED Off = 0) when
+`[this+0x83E] != 0`, else an 18-entry list without Colourful/Spectrum (renumbered 1..=0x11).
+The constructor sets `[this+0x83B] = 0x01010001` (`0x413F9D`), so `0x83E = 1`: the 20-entry
+list applies (as implemented in `src/lighting.rs`). Start-up capture: the original applies the
+stored effect `0B FF 00 00 00 00 00 01 05 03 00 00 00 AA 55` (Rolling, red, random, 5/3,
+direction 0), byte-identical to our default Rolling.
+
 ### 2.3 Output reports
 
 `0x4571F0` sends 4096-byte payloads:

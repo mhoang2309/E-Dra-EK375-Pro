@@ -122,21 +122,25 @@ impl<T: Transport> Device<T> {
         let reports = config
             .reports()
             .map_err(|_| DeviceError::InvalidValue("brightness/speed must be 0..=5"))?;
-        for report in &reports {
-            self.transport.write_feature(report)?;
-        }
+        crate::lighting::send_sequence(&mut self.transport, &reports)?;
         Ok(())
     }
 
-    /// `0x42D440` (`0x23`) / `0x427C40` (`0x20`): see `crate::perkey`. All reports go to the
-    /// same feature channel; the sequence's `chunk_delay_ms` is the original's per-report Sleep.
+    /// `0x42D440` (`0x23`) / `0x427C40` (`0x20`): see `crate::perkey`. Commands are verified
+    /// writes; the table chunks go out unverified like the original's bulk writers
+    /// (`Sequence::data`, `Sleep(data_delay_ms)` after each chunk). A `0x23` upload is followed
+    /// by the custom effect selector (`0x42D7C0`, `Sequence::then`).
     pub fn set_per_key(&mut self, request: &crate::perkey::Request) -> Result<(), DeviceError> {
         let seq = request.sequence();
-        for report in &seq.reports {
-            self.transport.write_feature(report)?;
-            if seq.chunk_delay_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(seq.chunk_delay_ms as u64));
+        for (i, report) in seq.reports.iter().enumerate() {
+            if seq.data.contains(&i) {
+                self.transport.write_feature_unverified(report, 0, seq.data_delay_ms as u32)?;
+            } else {
+                self.transport.write_feature(report)?;
             }
+        }
+        if !seq.then.is_empty() {
+            crate::lighting::send_sequence(&mut self.transport, &seq.then)?;
         }
         Ok(())
     }
@@ -294,6 +298,14 @@ impl<T: Transport> Transport for DryRunTransport<T> {
             return Ok(());
         }
         self.inner.write_feature(report)
+    }
+
+    fn write_feature_unverified(&mut self, report: &[u8; 65], before_ms: u32, after_ms: u32) -> Result<(), TransportError> {
+        if self.dry_run {
+            (self.log)("feature (no verify)", report);
+            return Ok(());
+        }
+        self.inner.write_feature_unverified(report, before_ms, after_ms)
     }
 
     fn write_output(&mut self, report: &[u8; 4097]) -> Result<(), TransportError> {

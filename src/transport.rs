@@ -18,7 +18,21 @@ impl std::fmt::Display for TransportError {
 impl std::error::Error for TransportError {}
 
 pub trait Transport {
+    /// Verified feature write (the original's `0x456E40(.., verify=1)`).
     fn write_feature(&mut self, report: &[u8; 65]) -> Result<(), TransportError>;
+
+    /// Feature write *without* the verify GET: `Sleep(before_ms)`, SetFeature, `Sleep(after_ms)`.
+    /// The original uses it for effect records (`0x456E40(.., verify=0)`) and for table chunks
+    /// (bulk branch of `0x456E40`, `0x4570D0`). Defaults to [`Transport::write_feature`].
+    fn write_feature_unverified(
+        &mut self,
+        report: &[u8; 65],
+        before_ms: u32,
+        after_ms: u32,
+    ) -> Result<(), TransportError> {
+        let _ = (before_ms, after_ms);
+        self.write_feature(report)
+    }
     fn write_output(&mut self, report: &[u8; 4097]) -> Result<(), TransportError>;
     fn read_input(&mut self) -> Result<[u8; 4], TransportError>;
 

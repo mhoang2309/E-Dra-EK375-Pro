@@ -1,4 +1,4 @@
-//! Per-key colour commands of the Custom Lighting screens, described in
+﻿//! Per-key colour commands of the Custom Lighting screens, described in
 //! `docs/SPEC.md` section 9.
 //!
 //! * `0x23` custom-light colour table, builder `0x42D440` (screen 06, sent on Apply):
@@ -55,9 +55,9 @@ pub enum Kind {
 /// Why the UI submitted the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// "Ứng dụng" button.
+    /// "á»¨ng dá»¥ng" button.
     Apply,
-    /// "Đặt lại" button (the colours are already cleared).
+    /// "Äáº·t láº¡i" button (the colours are already cleared).
     Reset,
     /// Colours changed while painting (the original's idle upload of the Custom Light tab).
     Live,
@@ -67,8 +67,10 @@ pub enum Action {
 /// `Sleep` at `0x456EB5`). The "5" the `0x20` builders push is this delay, NOT a channel: all
 /// commands use the same device object (`[this+0x814]`, MI_03 feature channel).
 pub const REALTIME_DELAY_MS: u8 = 5;
-/// `[this+0x850]` is not recovered; the `0xF5` read path uses 5 ms as well.
-pub const CONFIG_DELAY_MS: u8 = 5;
+/// `[this+0x850]`: ~10 ms measured on the original (hid.dll proxy capture), see SPEC 2.2a.
+pub const CONFIG_DELAY_MS: u8 = 10;
+/// `Sleep(2)` after each chunk in the bulk writer `0x4570D0` (`0x20` tables).
+pub const BULK_DELAY_MS: u8 = 2;
 
 /// What the UI hands to the device hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,11 +90,21 @@ impl Request {
 }
 
 /// Reports to send in order.
+///
+/// Commands (`04 ..`) are verified writes (`0x456E40(.., verify=1)`: Sleep, SET, Sleep, GET).
+/// The table chunks (`data`) go out like the original's bulk writers, without a GET:
+/// `0x23` through the `len > 0x41` branch of `0x456E40` (SET, `Sleep([this+0x850])`), `0x20`
+/// through `0x4570D0` (SET, `Sleep(2)`, whole table within 100 ms).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sequence {
-    /// Sleep after each report (ms).
-    pub chunk_delay_ms: u8,
+    /// Sleep after each unverified table chunk (ms).
+    pub data_delay_ms: u8,
+    /// Indices into `reports` of the table chunks.
+    pub data: std::ops::Range<usize>,
     pub reports: Vec<Report>,
+    /// Effect sequence sent afterwards (`0x42D440` ends with `call 0x42D7C0`, the mode `0x80`
+    /// custom effect selector); empty for `0x20`.
+    pub then: Vec<Report>,
 }
 
 fn cmd(command: Command, byte8: Option<u8>) -> Report {
@@ -164,9 +176,11 @@ pub fn custom_light_sequence(colors: &KeyColors, variant: Variant) -> Sequence {
         Some(if variant == Variant::Full { 9 } else { 3 }),
     ));
     reports.extend(feature_reports(&custom_light_table(colors, variant)));
+    let data = 2..reports.len();
     reports.push(cmd(Command::Commit, None));
     reports.push(cmd(Command::Finalize, None));
-    Sequence { chunk_delay_ms: CONFIG_DELAY_MS, reports }
+    let then = custom_effect_select_reports(CustomEffectRow::default_row());
+    Sequence { data_delay_ms: CONFIG_DELAY_MS, data, reports, then }
 }
 
 /// `0x427C40`: `04 20`, table (64-byte chunks), `04 02`.
@@ -176,13 +190,15 @@ pub fn per_key_sequence(colors: &KeyColors, variant: Variant) -> Sequence {
         Some(if variant == Variant::Full { 8 } else { 3 }),
     )];
     reports.extend(feature_reports(&per_key_table(colors, variant)));
+    let data = 1..reports.len();
     reports.push(cmd(Command::Commit, None));
-    Sequence { chunk_delay_ms: REALTIME_DELAY_MS, reports }
+    Sequence { data_delay_ms: BULK_DELAY_MS, data, reports, then: Vec::new() }
 }
 
 /// The row `0x42D7C0` reads from `t_light_data` (mode `0x14`, selection = its argument). The
 /// UI mode list / speed / random controls of screen 07 are not mapped to these bytes (not
-/// determinable from the binary), so the UI never sends this.
+/// determinable from the binary); the `0x23` sequence sends the profile default row
+/// ([`CustomEffectRow::default_row`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CustomEffectRow {
     /// Record byte 8 (`[ebp-0x5f]`).
@@ -191,6 +207,14 @@ pub struct CustomEffectRow {
     pub p123: [u8; 3],
     /// Record byte 11 (`[ebp-0x5b]`).
     pub b11: u8,
+}
+
+impl CustomEffectRow {
+    /// Default row of mode `0x14` from the profile initialiser: colortype 0, red, direction 0
+    /// (same as `lighting::CustomEffectSelector::default`).
+    pub fn default_row() -> Self {
+        Self { b8: 0, p123: [0xFF, 0, 0], b11: 0 }
+    }
 }
 
 /// `0x42D7C0`: `04 18`, `04 13` (`byte[8]=1`), 64-byte record (`byte0=0x80`, `byte[9..=10]=5,5`,
@@ -246,7 +270,9 @@ mod tests {
     #[test]
     fn custom_sequence_order() {
         let s = custom_light_sequence(&sample(), Variant::Full);
-        assert_eq!(s.chunk_delay_ms, CONFIG_DELAY_MS);
+        assert_eq!(s.data_delay_ms, CONFIG_DELAY_MS);
+        assert_eq!(s.data, 2..11);
+        assert_eq!(s.then[2][1], 0x80, "custom effect selector follows");
         // begin, header, 9 data chunks, commit, finalize
         assert_eq!(s.reports.len(), 1 + 1 + 9 + 1 + 1);
         assert_eq!(s.reports[0][2], 0x18);
@@ -285,7 +311,9 @@ mod tests {
     #[test]
     fn per_key_sequence_order() {
         let s = per_key_sequence(&sample(), Variant::Full);
-        assert_eq!(s.chunk_delay_ms, REALTIME_DELAY_MS);
+        assert_eq!(s.data_delay_ms, BULK_DELAY_MS);
+        assert_eq!(s.data, 1..9);
+        assert!(s.then.is_empty());
         assert_eq!(s.reports.len(), 1 + 8 + 1); // header, 8 chunks, commit; no 0x18/0xF0
         assert_eq!(&s.reports[0][1..4], &[0x04, 0x20, 0x00]);
         assert_eq!(s.reports[0][9], 8);
@@ -309,7 +337,7 @@ mod tests {
             ("0x23", custom_light_sequence(&sample(), Variant::Full)),
             ("0x20", per_key_sequence(&sample(), Variant::Full)),
         ] {
-            eprintln!("{name} delay {} ms, {} reports", s.chunk_delay_ms, s.reports.len());
+            eprintln!("{name} delay {} ms, {} reports", s.data_delay_ms, s.reports.len());
             for r in s.reports.iter().take(3) {
                 eprintln!("  {}", r.iter().take(24).map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "));
             }
