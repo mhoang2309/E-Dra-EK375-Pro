@@ -21,7 +21,10 @@ use ek375::keymap::{KeyAction, PHYSICAL_KEYS};
 use ek375::keymap_table::{self as kt, KeyMap, Profile};
 use ek375::macros::Macro;
 
-const DEFAULT_PROFILE: &str = "Kế hoạch cấu hình";
+/// Name shown for the profile before any is saved.
+fn default_profile() -> String {
+    if crate::strings::language() == crate::strings::VIETNAMESE { "Cấu hình mặc định" } else { "Default profile" }.to_owned()
+}
 
 #[derive(Clone)]
 struct State {
@@ -36,20 +39,25 @@ struct State {
     names: Vec<String>,
     rename: Option<String>,
     loaded: bool,
-    /// Macro assignment row (SPEC 5.15): saved macros, chosen macro, play mode 0..=2, loop count text.
+    /// Saved macros for the right-click menu (re-read when the menu opens) and the loop count
+    /// used by "Phát nhiều lần" (SPEC 5.15).
     macros: Vec<Macro>,
-    macros_fresh: bool,
-    macro_idx: usize,
-    macro_mode: u8,
-    macro_count: String,
+    macro_count: u32,
+    /// Modifier mask (bit 0 Ctrl, 1 Shift, 2 Alt, 3 Win: HID `E0..E3`) held for "Tổ hợp phím":
+    /// while non-zero, a picker key is assigned as that combination.
+    mods: u8,
+    /// Profile waiting for the delete confirmation.
+    confirm_delete: Option<String>,
+    /// Status line (text, time it was set).
+    msg: Option<(String, f64)>,
 }
 
 impl State {
     fn new() -> Self {
-        Self { profile: 0, layer: 0, mode: 0, base: KeyMap::default(), fnl: KeyMap::default(), sel: None, dirty: false, names: Vec::new(), rename: None, loaded: false, macros: Vec::new(), macros_fresh: false, macro_idx: 0, macro_mode: 0, macro_count: String::new() }
+        Self { profile: 0, layer: 0, mode: 0, base: KeyMap::default(), fnl: KeyMap::default(), sel: None, dirty: false, names: Vec::new(), rename: None, loaded: false, macros: Vec::new(), macro_count: 2, mods: 0, confirm_delete: None, msg: None }
     }
     fn name(&self) -> String {
-        self.names.get(self.profile).cloned().unwrap_or_else(|| DEFAULT_PROFILE.to_owned())
+        self.names.get(self.profile).cloned().unwrap_or_else(default_profile)
     }
     fn profile_data(&self) -> Profile {
         Profile { name: self.name(), mode: self.mode as u8, base: self.base.clone(), fn_layer: self.fnl.clone() }
@@ -86,6 +94,10 @@ impl State {
         self.dirty = true;
         self.save();
     }
+    /// Restore the selected key to its default function (all-zero entry = no override).
+    fn assign_default(&mut self) {
+        self.assign(KeyAction::Raw([0; 4]));
+    }
     fn request(&self) -> kt::Request {
         kt::Request { base: self.base.clone(), fn_layer: self.fnl.clone() }
     }
@@ -119,12 +131,124 @@ fn picker_codes() -> Vec<Option<u8>> {
     v
 }
 
-fn describe(name: &str, e: [u8; 4]) -> String {
-    if e == [0; 4] {
-        format!("{name}: default")
-    } else {
-        format!("{name}: {:02X} {:02X} {:02X} {:02X}", e[0], e[1], e[2], e[3])
+/// Readable name of a HID keyboard usage.
+fn hid_name(code: u8) -> String {
+    match code {
+        0x04..=0x1D => ((b'A' + code - 0x04) as char).to_string(),
+        0x1E..=0x26 => ((b'1' + code - 0x1E) as char).to_string(),
+        0x27 => "0".into(),
+        0x3A..=0x45 => format!("F{}", code - 0x39),
+        0x59..=0x61 => format!("Num {}", code - 0x58),
+        0x62 => "Num 0".into(),
+        _ => {
+            let n = match code {
+                0x28 => "Enter",
+                0x29 => "Esc",
+                0x2A => "Backspace",
+                0x2B => "Tab",
+                0x2C => "Space",
+                0x2D => "-",
+                0x2E => "=",
+                0x2F => "[",
+                0x30 => "]",
+                0x31 => "\\",
+                0x33 => ";",
+                0x34 => "'",
+                0x35 => "`",
+                0x36 => ",",
+                0x37 => ".",
+                0x38 => "/",
+                0x39 => "Caps Lock",
+                0x46 => "Print Screen",
+                0x47 => "Scroll Lock",
+                0x48 => "Pause",
+                0x49 => "Insert",
+                0x4A => "Home",
+                0x4B => "Page Up",
+                0x4C => "Delete",
+                0x4D => "End",
+                0x4E => "Page Down",
+                0x4F => "→",
+                0x50 => "←",
+                0x51 => "↓",
+                0x52 => "↑",
+                0x53 => "Num Lock",
+                0x54 => "Num /",
+                0x55 => "Num *",
+                0x56 => "Num -",
+                0x57 => "Num +",
+                0x58 => "Num Enter",
+                0x63 => "Num .",
+                0x65 => "Menu",
+                0xE0 => "Ctrl",
+                0xE1 => "Shift",
+                0xE2 => "Alt",
+                0xE3 => "Win",
+                0xE4 => "Ctrl phải",
+                0xE5 => "Shift phải",
+                0xE6 => "Alt phải",
+                0xE7 => "Win phải",
+                _ => return format!("0x{code:02X}"),
+            };
+            n.into()
+        }
     }
+}
+
+/// Modifier names of a `02 mask ..` entry, left modifiers first.
+fn mod_names(mask: u8) -> Vec<String> {
+    (0..8).filter(|b| mask & (1 << b) != 0).map(|b| hid_name(0xE0 + b)).collect()
+}
+
+/// Mouse actions (entry `01 ..`, record type 5) in menu order with their strings 170..178.
+const MOUSE: [(u8, u32); 8] = [(1, 170), (2, 172), (3, 173), (4, 174), (5, 175), (6, 176), (7, 177), (8, 178)];
+/// Media keys (entry `03 code ..`, record type 6) with strings 179..185.
+const MEDIA: [(u8, u32); 7] = [(1, 179), (2, 180), (3, 181), (4, 182), (5, 183), (6, 184), (7, 185)];
+/// Windows shortcuts (entry `02 mask key`, record type 7): Win+D, Win+E, Win+L, Ctrl+W, Alt+Tab,
+/// Ctrl+C, Ctrl+V, Ctrl+X with strings 186..190, 54, 55, 56.
+const SHORTCUTS: [(u8, u32); 8] = [(1, 186), (2, 187), (3, 188), (4, 189), (5, 190), (6, 54), (7, 55), (8, 56)];
+
+/// What a key entry does, in words ("Mặc định", "Ctrl + C", "Tăng âm lượng", "Macro: …").
+fn describe_action(e: [u8; 4], macros: &[Macro]) -> String {
+    if e == [0; 4] {
+        return kb(160);
+    }
+    if e == [0x02, 0, 0, 0] {
+        return kb(161);
+    }
+    match KeyAction::decode(e) {
+        KeyAction::Keyboard { subtype } => MOUSE.iter().find(|m| m.0 == subtype).map_or_else(String::new, |m| kb(m.1)),
+        KeyAction::Consumer { subtype } => MEDIA.iter().find(|m| m.0 == subtype).map_or_else(String::new, |m| kb(m.1)),
+        KeyAction::Mouse { subtype } if subtype <= 8 => SHORTCUTS.iter().find(|m| m.0 == subtype).map_or_else(String::new, |m| kb(m.1)),
+        KeyAction::Macro { slot, b20, b24 } => {
+            let name = macros.iter().find(|m| m.slot == slot).map_or_else(|| format!("#{slot}"), |m| m.name.clone());
+            let how = match b20 {
+                1 => format!("{} ×{b24}", kb(197)),
+                2 => kb(198),
+                _ => kb(196),
+            };
+            format!("Macro: {name} ({how})")
+        }
+        _ if e[0] == 0x02 => {
+            let mut parts = mod_names(e[1]);
+            if e[2] != 0 {
+                parts.push(hid_name(e[2]));
+            }
+            parts.join(" + ")
+        }
+        _ if e[0] == 0x03 => {
+            let usage = u16::from_le_bytes([e[1], e[2]]);
+            kt::ICON_USAGES.iter().position(|&u| u == usage).map_or_else(|| format!("0x{usage:04X}"), |i| kb(570 + i as u32))
+        }
+        _ => format!("{:02X} {:02X} {:02X} {:02X}", e[0], e[1], e[2], e[3]),
+    }
+}
+
+/// Readable name of a physical key of the layout file.
+fn key_label(k: usize) -> String {
+    let n = PHYSICAL_KEYS[k].name;
+    let mut c = n.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
 }
 
 const ICON_DY: f32 = 5.0;
@@ -200,12 +324,24 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     let kbv = keyboard::show(ui, s);
     crate::widgets::key_colors::paint(ui, s, crate::widgets::key_colors::Legend::Grey(0x1E));
     let p = ui.painter().clone();
-    // Click a key of the render to select it.
-    if kbv.response.clicked() {
+    let now = ui.ctx().input(|i| i.time);
+    // Click (or right-click) a key of the render to select it.
+    if kbv.response.clicked() || kbv.response.secondary_clicked() {
         if let Some(k) = kbv.response.interact_pointer_pos().and_then(|q| crate::widgets::key_colors::hit_key(kbv.to_image(q))) {
-            st.sel = if PHYSICAL_KEYS[k].name == "fn" { None } else { Some(k) };
-            st.macros_fresh = false;
+            if PHYSICAL_KEYS[k].name == "fn" {
+                st.sel = None;
+                st.msg = Some((kb(155), now));
+            } else {
+                st.sel = Some(k);
+            }
+            if kbv.response.secondary_clicked() {
+                st.macros = macro_hook::list();
+            }
         }
+    }
+    // Right-click menu of the selected key (the original's "Right-click for more functions").
+    if st.sel.is_some() && !s.frozen {
+        kbv.response.clone().context_menu(|ui| key_menu(ui, &mut st));
     }
     if let Some(k) = st.sel {
         let r = kbv.rect_to_screen(crate::widgets::key_colors::key_rect(k)).expand(1.0);
@@ -215,7 +351,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     // Left: toolbar (on the chrome panel) and profile list body.
     let tb = skin::profile_toolbar(ui, s, pos2(101.0, 70.0), Backdrop::Panel(51), [100, 101, 102, 103, 104]);
     s.tint(&p, Rect::from_min_max(pos2(71.0, 100.0), pos2(290.0, 719.0)), 91);
-    let items = if st.names.is_empty() { vec![DEFAULT_PROFILE.to_owned()] } else { st.names.clone() };
+    let items = if st.names.is_empty() { vec![default_profile()] } else { st.names.clone() };
     if radio_list::list(ui, s, id.with("profiles"), pos2(71.0, 100.0), 219.0, &items, &mut st.profile, Color32::from_gray(0x5C)) {
         let n = st.name();
         st.base = KeyMap::default();
@@ -224,7 +360,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         st.dirty = false;
     }
     if let Some(i) = tb {
-        toolbar_action(&mut st, i);
+        toolbar_action(&mut st, i, now);
     }
 
     // Layer switch.
@@ -236,12 +372,14 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         }
         let fill = if st.layer == i { ACCENT } else if s.hovered(&resp) { Color32::from_rgb(0x5A, 0x58, 0x52) } else { Color32::from_rgb(0x47, 0x45, 0x3F) };
         p.rect_filled(r, 4.0, fill);
-        gditext::text(&p, r.center() - vec2(0.0, 1.5), Align2::CENTER_CENTER, label, theme::semibold(16.0), Color32::WHITE, Backdrop::flat(fill));
+        gditext::text_fit(&p, r.center() - vec2(0.0, 1.5), Align2::CENTER_CENTER, label, theme::semibold(16.0), r.width() - 8.0, Color32::WHITE, Backdrop::flat(fill));
     }
-    // Mode links (the original clips both at x=1134). With the full labels the second link would
-    // run off the window, so it sits under the first one instead.
-    for (i, (label, x, dy)) in [(kb(98), 967.0, 0.0), (kb(99), 967.0, 22.0)].iter().enumerate() {
-        let gw = gditext::measure(&p, label, &theme::extrabold(16.0)).x;
+    // Fn mode links on one line like the original (x = 967 and 1077), the second moved right when
+    // the first is longer, and both kept inside the window.
+    let w0 = gditext::measure(&p, &kb(98), &theme::extrabold(16.0)).x;
+    let x1 = (967.0 + w0 + 16.0).max(1077.0);
+    for (i, (label, x, dy)) in [(kb(98), 967.0, 0.0), (kb(99), x1, 0.0)].iter().enumerate() {
+        let gw = gditext::measure(&p, label, &theme::extrabold(16.0)).x.min(1192.0 - x);
         let r = Rect::from_min_size(pos2(*x, 84.0 + dy), vec2(gw, 22.0));
         let resp = ui.interact(r, id.with(("mode", i)), Sense::click());
         if resp.clicked() {
@@ -251,8 +389,10 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
             }
         }
         let col = if st.mode == i { Color32::WHITE } else { ACCENT };
-        gditext::text(&p, pos2(*x, 94.0 + dy), Align2::LEFT_CENTER, label, theme::extrabold(16.0), col, Backdrop::Bkg);
-        p.rect_filled(Rect::from_min_size(pos2(*x, 101.0 + dy), vec2(gw, 1.0)), 0.0, col);
+        let (tr, _) = gditext::text_fit(&p, pos2(*x, 94.0 + dy), Align2::LEFT_CENTER, label, theme::extrabold(16.0), gw, col, Backdrop::Bkg);
+        p.rect_filled(Rect::from_min_size(pos2(*x, 101.0 + dy), vec2(tr.width().min(gw), 1.0)), 0.0, col);
+        // The Fn mode is kept in the profile; its key-table encoding is not decoded yet.
+        crate::widgets::tip::show(ui, s, &resp, "Lưu trong cấu hình; chưa gửi xuống bàn phím (mã lệnh chưa giải mã)");
     }
 
     // Function icon row.
@@ -270,6 +410,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
             skin::sprite(ui.ctx(), &s.assets, &format!("fn_{name}"), bytes, 20, 0, (tl.x as i32, tl.y as i32), bg)
         };
         skin::paint(&p, &tex, tl);
+        crate::widgets::tip::show(ui, s, &resp, &kb(570 + i as u32));
         if resp.clicked() {
             st.assign(KeyAction::consumer_usage(kt::ICON_USAGES[i]));
         }
@@ -285,8 +426,15 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         gditext::text(&p, fill.center() - vec2(dx, 1.0), Align2::CENTER_CENTER, label, theme::semibold(9.0), Color32::WHITE, Backdrop::flat(c));
     }
     if let Some(i) = clicked_key {
-        if let Some(Some(code)) = codes.get(i) {
-            st.assign(KeyAction::key(0, *code));
+        match codes.get(i) {
+            Some(Some(code)) if st.sel.is_some() => {
+                // With "Tổ hợp phím" modifiers held, the picker key becomes that combination.
+                let action = if st.mods != 0 && !(0xE0..=0xE7).contains(code) { KeyAction::Raw([0x02, st.mods, *code, 0]) } else { KeyAction::key(0, *code) };
+                st.assign(action);
+                st.mods = 0;
+            }
+            Some(Some(_)) => st.msg = Some(("Hãy chọn một phím trên bàn phím trước".into(), now)),
+            _ => st.msg = Some((kb(155), now)),
         }
     }
 
@@ -294,10 +442,14 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     // untouched screen stays identical to the reference).
     if let Some(k) = st.sel {
         let e = st.map().get(PHYSICAL_KEYS[k].index);
-        gditext::text(&p, pos2(349.0, 108.0), Align2::LEFT_CENTER, &describe(PHYSICAL_KEYS[k].name, e), theme::semibold(14.0), Color32::WHITE, Backdrop::Bkg);
-    }
-    if st.sel.is_some() {
-        macro_row(ui, &mut st);
+        let layer = if st.layer == 0 { kb(95) } else { kb(96) };
+        let mut line = format!("{} ({layer}): {}", key_label(k), describe_action(e, &st.macros));
+        if st.mods != 0 {
+            line = format!("{}: {} + … (chọn phím ở bảng dưới)", kb(131), mod_names(st.mods).join(" + "));
+        }
+        gditext::text_fit(&p, pos2(349.0, 114.0), Align2::LEFT_CENTER, &line, theme::semibold(14.0), 600.0 - 349.0 + 10.0, Color32::WHITE, Backdrop::Bkg);
+    } else if !s.frozen && !st.dirty {
+        gditext::text_fit(&p, pos2(349.0, 92.0), Align2::LEFT_CENTER, "Chọn một phím để gán; nhấp chuột phải để có thêm chức năng", theme::semibold(14.0), 600.0, Color32::from_gray(0xC8), Backdrop::Bkg);
     }
     if st.sel.is_some() || st.dirty {
         for (i, label) in [kb(360), kb(60)].iter().enumerate() {
@@ -306,13 +458,17 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
             let fill = if s.hovered(&resp) { Color32::from_gray(0xEE) } else { Color32::from_gray(0xDB) };
             p.rect_filled(r, 3.0, Color32::from_gray(0x54));
             p.rect_filled(r.shrink(1.0), 2.0, fill);
-            gditext::text(&p, r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, label, theme::semibold(16.0), Color32::from_gray(0x80), Backdrop::flat(fill));
+            gditext::text_fit(&p, r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, label, theme::semibold(16.0), r.width() - 8.0, Color32::from_gray(0x30), Backdrop::flat(fill));
+            if i == 0 {
+                crate::widgets::tip::show(ui, s, &resp, "Đưa mọi phím của lớp này về mặc định");
+            }
             if resp.clicked() {
                 if i == 0 {
                     // Restore defaults: the table the original builds for an unconfigured layer.
                     *st.map() = KeyMap::default();
                     st.dirty = true;
                     st.save();
+                    st.msg = Some(("Đã đặt lại lớp phím về mặc định (nhấn Áp dụng để gửi)".into(), now));
                 } else {
                     st.save();
                     // Key entries `06 slot mode count` need the macro table on the keyboard first.
@@ -321,60 +477,120 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                     }
                     hook::submit(&st.request());
                     st.dirty = false;
+                    let dry = crate::live::status().map_or(true, |x| x.dry_run);
+                    let text = if crate::live::status().is_none() {
+                        "Đã lưu; không kết nối dịch vụ thiết bị".to_owned()
+                    } else if dry {
+                        "Chế độ thử: đã lưu nhưng CHƯA gửi xuống bàn phím (bật “Gửi lệnh thật” ở Cài đặt)".to_owned()
+                    } else {
+                        "Đã gửi sơ đồ phím xuống bàn phím".to_owned()
+                    };
+                    st.msg = Some((text, now));
                 }
             }
         }
     }
-    rename_window(ui.ctx(), &mut st);
+    // Status line at the foot of the profile panel (kept 6 s).
+    if let Some((m, t)) = st.msg.clone() {
+        if now - t < 6.0 && !s.frozen {
+            gditext::text_fit(&p, pos2(80.0, 700.0), Align2::LEFT_CENTER, &m, theme::semibold(13.0), 202.0, Color32::WHITE, Backdrop::Panel(91));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(6.0 - (now - t)));
+        } else {
+            st.msg = None;
+        }
+    }
+    dialogs(ui.ctx(), &mut st, now);
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
 }
 
-/// Macro assignment of the selected key (shown once a key is selected): pick a saved macro, its
-/// play mode (play once / N times / until the key is pressed again) and assign it. The entry is
-/// `[06, slot, mode, count]` (SPEC 5.15); Apply uploads the macro table before the key maps.
-fn macro_row(ui: &mut Ui, st: &mut State) {
-    if !st.macros_fresh {
-        st.macros = macro_hook::list();
-        st.macros_fresh = true;
-        st.macro_idx = st.macro_idx.min(st.macros.len().saturating_sub(1));
-        let cur = st.sel.map(|k| st.map().get(PHYSICAL_KEYS[k].index)).and_then(KeyAction::as_macro);
-        if let Some((slot, mode, count)) = cur {
-            if let Some(i) = st.macros.iter().position(|m| m.slot == slot) {
-                st.macro_idx = i;
+/// Right-click menu of the selected key: default / disabled, mouse, media, Windows shortcuts,
+/// key combination and macro (the original's menu, strings 120..199). Every entry uses an entry
+/// format decoded from the original (SPEC 5.7 entry conversion table).
+fn key_menu(ui: &mut Ui, st: &mut State) {
+    ui.set_min_width(200.0);
+    if ui.button(kb(160)).clicked() {
+        st.assign_default();
+        ui.close_menu();
+    }
+    if ui.button(kb(161)).clicked() {
+        st.assign(KeyAction::key(0, 0));
+        ui.close_menu();
+    }
+    ui.separator();
+    ui.menu_button(kb(124), |ui| {
+        for (sub, s) in MOUSE {
+            if ui.button(kb(s)).clicked() {
+                st.assign(KeyAction::Keyboard { subtype: sub });
+                ui.close_menu();
             }
-            st.macro_mode = mode.min(2);
-            st.macro_count = if mode == 1 { count.to_string() } else { String::new() };
         }
-    }
-    let y = 108.0;
-    let label = kb(122);
-    gditext::text(ui.painter(), pos2(560.0, y + 10.0), Align2::LEFT_CENTER, &label, theme::semibold(14.0), Color32::WHITE, Backdrop::Bkg);
-    let name = st.macros.get(st.macro_idx).map_or("-".to_owned(), |m| m.name.clone());
-    let n = st.macros.len();
-    let btn = |ui: &mut Ui, x: f32, w: f32, t: &str, tag: &str| ui.put(Rect::from_min_size(pos2(x, y), vec2(w, 20.0)), egui::Button::new(egui::RichText::new(t).size(12.0))).on_hover_text(tag).clicked();
-    if btn(ui, 700.0, 22.0, "<", "prev") && n > 0 {
-        st.macro_idx = (st.macro_idx + n - 1) % n;
-    }
-    ui.put(Rect::from_min_size(pos2(724.0, y), vec2(130.0, 20.0)), egui::Label::new(egui::RichText::new(name).size(12.0).color(Color32::WHITE)).truncate());
-    if btn(ui, 858.0, 22.0, ">", "next") && n > 0 {
-        st.macro_idx = (st.macro_idx + 1) % n;
-    }
-    let modes = [kb(196), kb(197), kb(198)];
-    if btn(ui, 886.0, 124.0, &modes[st.macro_mode.min(2) as usize], "play mode") {
-        st.macro_mode = (st.macro_mode + 1) % 3;
-    }
-    if st.macro_mode == 1 {
-        ui.put(Rect::from_min_size(pos2(1014.0, y), vec2(40.0, 20.0)), egui::TextEdit::singleline(&mut st.macro_count).hint_text("1-255"));
-    }
-    if btn(ui, 1060.0, 80.0, &kb(57), "assign macro") && n > 0 {
-        let slot = st.macros[st.macro_idx].slot;
-        let count = st.macro_count.trim().parse::<u32>().unwrap_or(1).clamp(1, 255) as u8;
-        st.macro_count = if st.macro_mode == 1 { count.to_string() } else { String::new() };
-        st.assign(KeyAction::macro_play(slot, st.macro_mode, count));
-    }
+    });
+    ui.menu_button(kb(125), |ui| {
+        for (sub, s) in MEDIA {
+            if ui.button(kb(s)).clicked() {
+                st.assign(KeyAction::Consumer { subtype: sub });
+                ui.close_menu();
+            }
+        }
+    });
+    ui.menu_button(kb(126), |ui| {
+        for (sub, s) in SHORTCUTS {
+            let combo = match sub {
+                1 => "Win + D",
+                2 => "Win + E",
+                3 => "Win + L",
+                4 => "Ctrl + W",
+                5 => "Alt + Tab",
+                6 => "Ctrl + C",
+                7 => "Ctrl + V",
+                _ => "Ctrl + X",
+            };
+            if ui.button(format!("{}  ({combo})", kb(s))).clicked() {
+                st.assign(KeyAction::Mouse { subtype: sub });
+                ui.close_menu();
+            }
+        }
+    });
+    ui.menu_button(kb(131), |ui| {
+        ui.label("Chọn phím bổ trợ, rồi chọn phím ở bảng bên dưới:");
+        for (bit, name) in [(0u8, "Ctrl"), (1, "Shift"), (2, "Alt"), (3, "Win")] {
+            let mut on = st.mods & (1 << bit) != 0;
+            if ui.checkbox(&mut on, name).changed() {
+                st.mods ^= 1 << bit;
+            }
+        }
+        if ui.button("Xong").clicked() {
+            ui.close_menu();
+        }
+    });
+    ui.menu_button(kb(122), |ui| {
+        if st.macros.is_empty() {
+            ui.label("Chưa có macro nào (tạo ở mục Quản lý macro)");
+        }
+        let macros = st.macros.clone();
+        for m in &macros {
+            ui.menu_button(m.name.clone(), |ui| {
+                if ui.button(kb(196)).clicked() {
+                    st.assign(KeyAction::macro_play(m.slot, 0, 0));
+                    ui.close_menu();
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(kb(197)).clicked() {
+                        st.assign(KeyAction::macro_play(m.slot, 1, st.macro_count.clamp(1, 255) as u8));
+                        ui.close_menu();
+                    }
+                    ui.add(egui::DragValue::new(&mut st.macro_count).range(1..=255).prefix("×"));
+                });
+                if ui.button(kb(198)).clicked() {
+                    st.assign(KeyAction::macro_play(m.slot, 2, 0));
+                    ui.close_menu();
+                }
+            });
+        }
+    });
 }
 
-fn toolbar_action(st: &mut State, i: usize) {
+fn toolbar_action(st: &mut State, i: usize, now: f64) {
     match i {
         0 => {
             let name = hook::fresh_name();
@@ -385,61 +601,166 @@ fn toolbar_action(st: &mut State, i: usize) {
             st.profile = st.names.len() - 1;
             st.save();
             st.reload_list(Some(&name));
+            st.msg = Some((format!("Đã thêm cấu hình “{name}”"), now));
         }
         1 => {
-            if !st.names.is_empty() {
-                hook::delete(&st.name());
-                st.reload_list(None);
-                st.base = KeyMap::default();
-                st.fnl = KeyMap::default();
-                if let Some(n) = st.names.first().cloned() {
-                    st.load(&n);
-                }
+            if st.names.is_empty() {
+                st.msg = Some((kb(151), now));
+            } else {
+                st.confirm_delete = Some(st.name());
             }
         }
         2 => {
-            if !st.names.is_empty() {
+            if st.names.is_empty() {
+                st.msg = Some((kb(151), now));
+            } else {
                 st.rename = Some(st.name());
             }
         }
         3 => {
-            let added = hook::import_all();
-            st.reload_list(added.last().map(String::as_str));
-            if let Some(n) = added.last() {
-                st.load(n);
+            let pick = rfd::FileDialog::new().set_title(kb(103)).add_filter("Cấu hình phím (JSON)", &["json"]).pick_files();
+            if let Some(paths) = pick {
+                let (added, bad) = hook::import_from(&paths);
+                st.reload_list(added.last().map(String::as_str));
+                if let Some(n) = added.last() {
+                    st.base = KeyMap::default();
+                    st.fnl = KeyMap::default();
+                    st.load(n);
+                }
+                let mut m = if added.is_empty() { String::new() } else { format!("Đã nhập {} cấu hình", added.len()) };
+                if !bad.is_empty() {
+                    if !m.is_empty() {
+                        m.push_str("; ");
+                    }
+                    m.push_str(&format!("lỗi: {}", bad.join(", ")));
+                }
+                st.msg = Some((m, now));
             }
         }
         _ => {
-            let path = hook::export(&st.profile_data());
-            eprintln!("[keymap] exported to {}", path.display());
+            let p = st.profile_data();
+            let pick = rfd::FileDialog::new().set_title(kb(104)).add_filter("Cấu hình phím (JSON)", &["json"]).set_file_name(format!("{}.json", hook::clean(&p.name))).save_file();
+            if let Some(path) = pick {
+                st.msg = Some((
+                    match hook::export_to(&p, &path) {
+                        Ok(()) => format!("Đã xuất cấu hình ra {}", path.display()),
+                        Err(e) => format!("Lỗi xuất cấu hình: {e}"),
+                    },
+                    now,
+                ));
+            }
         }
     }
 }
 
-fn rename_window(ctx: &egui::Context, st: &mut State) {
-    let Some(mut text) = st.rename.take() else { return };
-    let (mut ok, mut cancel) = (false, false);
-    egui::Window::new("rename_keymap").title_bar(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-        let r = ui.text_edit_singleline(&mut text);
-        r.request_focus();
-        ui.horizontal(|ui| {
-            ok = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
-            cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+/// Small centred dialog in the app's style: `body` above, buttons `labels` below; returns the
+/// clicked button.
+fn dialog(ctx: &egui::Context, id: &str, body: impl FnOnce(&mut Ui), labels: &[String]) -> Option<usize> {
+    let mut out = None;
+    egui::Window::new(id)
+        .title_bar(false)
+        .resizable(false)
+        .collapsible(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(egui::Frame::window(&ctx.style()).fill(Color32::from_rgb(0x2B, 0x2B, 0x2B)).stroke(Stroke::new(1.0, Color32::from_gray(0x76))).inner_margin(16.0_f32))
+        .show(ctx, |ui| {
+            ui.set_min_width(300.0);
+            body(ui);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                for (i, l) in labels.iter().enumerate() {
+                    if ui.add(egui::Button::new(egui::RichText::new(l).size(15.0)).min_size(vec2(90.0, 28.0))).clicked() {
+                        out = Some(i);
+                    }
+                }
+            });
         });
-    });
-    if ok {
-        let old = st.name();
-        if let Some(new) = hook::rename(&old, &text) {
-            st.reload_list(Some(&new));
+    out
+}
+
+fn dialogs(ctx: &egui::Context, st: &mut State, now: f64) {
+    if let Some(mut text) = st.rename.take() {
+        let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let pick = dialog(
+            ctx,
+            "rename_keymap",
+            |ui| {
+                ui.label(egui::RichText::new(kb(102)).size(16.0).color(Color32::WHITE));
+                ui.add_space(6.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(280.0).font(egui::FontId::proportional(15.0)));
+                r.request_focus();
+            },
+            &[kb(524), kb(625)],
+        );
+        match (pick, enter, esc) {
+            (Some(0), ..) | (None, true, false) => {
+                if text.trim().is_empty() {
+                    st.msg = Some((kb(153), now));
+                    st.rename = Some(text);
+                } else {
+                    let old = st.name();
+                    match hook::rename(&old, &text) {
+                        Some(new) => {
+                            st.reload_list(Some(&new));
+                            st.msg = Some((format!("Đã đổi tên thành “{new}”"), now));
+                        }
+                        None => {
+                            st.msg = Some(("Tên này đã có, hãy chọn tên khác".into(), now));
+                            st.rename = Some(text);
+                        }
+                    }
+                }
+            }
+            (Some(_), ..) | (None, _, true) => {}
+            _ => st.rename = Some(text),
         }
-    } else if !cancel {
-        st.rename = Some(text);
+    }
+    if let Some(name) = st.confirm_delete.clone() {
+        let pick = dialog(
+            ctx,
+            "delete_keymap",
+            |ui| {
+                ui.label(egui::RichText::new(format!("Xóa cấu hình “{name}”?")).size(16.0).color(Color32::WHITE));
+            },
+            &[kb(51), kb(625)],
+        );
+        if pick.is_some() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            st.confirm_delete = None;
+        }
+        if pick == Some(0) {
+            hook::delete(&name);
+            st.reload_list(None);
+            st.base = KeyMap::default();
+            st.fnl = KeyMap::default();
+            if let Some(n) = st.names.first().cloned() {
+                st.load(&n);
+            }
+            st.msg = Some((format!("Đã xóa cấu hình “{name}”"), now));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_actions_are_described_in_words() {
+        crate::strings::set_language(crate::strings::VIETNAMESE);
+        assert_eq!(describe_action([0; 4], &[]), kb(160));
+        assert_eq!(describe_action([0x02, 0, 0, 0], &[]), kb(161));
+        // Ctrl + Shift + C (mask 0b11, HID 0x06).
+        assert_eq!(describe_action([0x02, 0x03, 0x06, 0], &[]), "Ctrl + Shift + C");
+        assert_eq!(describe_action(KeyAction::key(0, 0x29).encode().unwrap(), &[]), "Esc");
+        assert_eq!(describe_action(KeyAction::Mouse { subtype: 3 }.encode().unwrap(), &[]), kb(188));
+        assert_eq!(describe_action(KeyAction::Consumer { subtype: 5 }.encode().unwrap(), &[]), kb(183));
+        assert_eq!(describe_action(KeyAction::Keyboard { subtype: 1 }.encode().unwrap(), &[]), kb(170));
+        // 0xE9 (volume up) decodes as the media entry, like the icon of the same usage.
+        assert_eq!(describe_action(KeyAction::consumer_usage(kt::ICON_USAGES[8]).encode().unwrap(), &[]), kb(183));
+        assert_eq!(describe_action(KeyAction::consumer_usage(kt::ICON_USAGES[0]).encode().unwrap(), &[]), kb(570));
+        assert!(describe_action(KeyAction::macro_play(3, 1, 5).encode().unwrap(), &[]).contains("×5"));
+    }
 
     #[test]
     fn picker_codes_align_with_keys() {
