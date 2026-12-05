@@ -194,23 +194,137 @@ fn gradient_at(stops: &[Rgb; 3], t: f32) -> Rgb {
 /// Green -> yellow -> red: the colour of a bar at `level` in [`MODE_LOUDNESS`].
 pub const LOUDNESS_STOPS: [Rgb; 3] = [[0, 255, 0], [255, 255, 0], [255, 0, 0]];
 
+/// How a user colour is painted across the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Paint {
+    /// The one colour `rgb`.
+    #[default]
+    Solid,
+    /// Every key column its own random vivid colour, fading to new ones (pace = speed).
+    Random,
+    /// A rainbow across the columns, scrolling with the animation phase.
+    Rainbow,
+}
+
+/// One user colour: a fixed colour, random colours or a rainbow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ColorSpec {
+    pub paint: Paint,
+    /// The colour of [`Paint::Solid`] (kept while another paint is chosen).
+    pub rgb: Rgb,
+}
+
+impl ColorSpec {
+    pub const fn solid(rgb: Rgb) -> Self {
+        Self { paint: Paint::Solid, rgb }
+    }
+}
+
+/// Number of key columns of [`GRID`].
+pub const KEY_COLUMNS: usize = 23;
+/// Image column -> key column (the key sampled at column `11 c` owns columns `11 c ..`).
+fn key_column(col: usize) -> usize {
+    (col / 11).min(KEY_COLUMNS - 1)
+}
+
+/// The random colours of [`Paint::Random`]: one per key column, fading from the current set to
+/// the next one; a new set is drawn when the fade ends. Deterministic (fixed seed).
+#[derive(Debug, Clone)]
+pub struct RandomColors {
+    cur: [Rgb; KEY_COLUMNS],
+    next: [Rgb; KEY_COLUMNS],
+    /// Fade position 0..1.
+    t: f32,
+    seed: u32,
+}
+
+impl Default for RandomColors {
+    fn default() -> Self {
+        let mut r = Self { cur: [[0; 3]; KEY_COLUMNS], next: [[0; 3]; KEY_COLUMNS], t: 0.0, seed: 0x2545_F491 };
+        r.cur = r.draw();
+        r.next = r.draw();
+        r
+    }
+}
+
+impl RandomColors {
+    /// Frames of one fade at the default speed (about 1.8 s).
+    pub const FADE_FRAMES: f32 = 120.0;
+
+    fn rand(&mut self) -> u32 {
+        // xorshift32
+        let mut x = self.seed;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.seed = x;
+        x
+    }
+
+    fn draw(&mut self) -> [Rgb; KEY_COLUMNS] {
+        let mut out = [[0; 3]; KEY_COLUMNS];
+        for c in out.iter_mut() {
+            *c = hsv((self.rand() % 360) as i32, 255);
+        }
+        out
+    }
+
+    /// One frame at animation `speed` (the default speed fades in [`Self::FADE_FRAMES`]).
+    pub fn advance(&mut self, speed: f32) {
+        self.t += speed / DEFAULT_SPEED / Self::FADE_FRAMES;
+        while self.t >= 1.0 {
+            self.t -= 1.0;
+            self.cur = self.next;
+            self.next = self.draw();
+        }
+    }
+
+    pub fn at(&self, key_col: usize) -> Rgb {
+        lerp(self.cur[key_col], self.next[key_col], self.t)
+    }
+}
+
+/// Colour of `spec` at image column `col`.
+pub fn resolve(spec: &ColorSpec, col: usize, phase: f32, rnd: &RandomColors) -> Rgb {
+    match spec.paint {
+        Paint::Solid => spec.rgb,
+        Paint::Random => rnd.at(key_column(col)),
+        Paint::Rainbow => hsv((col as f32 * 360.0 / IMG_W as f32 + phase) as i32, 255),
+    }
+}
+
+/// Image whose column `col` is a vertical gradient through `stops(col)` (bottom to top).
+fn gradient_image(b: i32, stops: impl Fn(usize) -> [Rgb; 3]) -> Image {
+    let mut img = vec![[0u8; 3]; IMG_W * IMG_H];
+    for col in 0..IMG_W {
+        let s = stops(col);
+        for row in 0..IMG_H {
+            img[row * IMG_W + col] = scaled(gradient_at(&s, (IMG_H - 1 - row) as f32 / (IMG_H - 1) as f32), b);
+        }
+    }
+    img
+}
+
 /// Image of any mode, original or added. `colors` are the user's colours: `[low, mid, high]`
 /// for [`MODE_CUSTOM_GRADIENT`]; [`MODE_CUSTOM_COLOR`] uses `colors[2]`. The level-driven
 /// modes (23..=25) have no fixed image and are built by [`Engine::tick`]; here they give the
 /// spectrum-cycle image so they still look sensible as a background.
-pub fn image(mode: u32, percent: i32, phase: f32, colors: &[Rgb; 3]) -> Option<Image> {
+pub fn image(mode: u32, percent: i32, phase: f32, colors: &[ColorSpec; 3], rnd: &RandomColors) -> Option<Image> {
     let b = bright(percent);
+    let at = |i: usize, col: usize| resolve(&colors[i], col, phase, rnd);
     match mode {
         0..=20 => mode_image(mode, percent, phase),
-        MODE_CUSTOM_COLOR => Some(vec![scaled(colors[2], b); IMG_W * IMG_H]),
-        MODE_CUSTOM_GRADIENT => {
+        MODE_CUSTOM_COLOR => {
             let mut img = vec![[0u8; 3]; IMG_W * IMG_H];
-            for row in 0..IMG_H {
-                let c = scaled(gradient_at(colors, (IMG_H - 1 - row) as f32 / (IMG_H - 1) as f32), b);
-                img[row * IMG_W..(row + 1) * IMG_W].fill(c);
+            for col in 0..IMG_W {
+                let c = scaled(at(2, col), b);
+                for row in 0..IMG_H {
+                    img[row * IMG_W + col] = c;
+                }
             }
             Some(img)
         }
+        MODE_CUSTOM_GRADIENT => Some(gradient_image(b, |col| [at(0, col), at(1, col), at(2, col)])),
         MODE_LOUDNESS | MODE_PEAK_HOLD | MODE_BASS_PULSE => mode_image(18, percent, phase),
         _ => None,
     }
@@ -404,10 +518,10 @@ pub struct Settings {
     pub speed: f32,
     /// User colours of the visualisation, `[low, mid, high]` ([`MODE_CUSTOM_GRADIENT`];
     /// [`MODE_CUSTOM_COLOR`] uses the last one).
-    pub fore_colors: [Rgb; 3],
+    pub fore_colors: [ColorSpec; 3],
     /// User colour of the background ([`MODE_CUSTOM_COLOR`]; [`MODE_CUSTOM_GRADIENT`] as background
     /// fades from black to it).
-    pub back_color: Rgb,
+    pub back_color: ColorSpec,
 }
 
 impl Default for Settings {
@@ -419,8 +533,8 @@ impl Default for Settings {
             back_brightness: 100,
             amplitude: 30,
             speed: DEFAULT_SPEED,
-            fore_colors: [[0, 0, 255], [0, 255, 255], [255, 255, 255]],
-            back_color: [0, 64, 255],
+            fore_colors: [ColorSpec::solid([0, 0, 255]), ColorSpec::solid([0, 255, 255]), ColorSpec::solid([255, 255, 255])],
+            back_color: ColorSpec::solid([0, 64, 255]),
         }
     }
 }
@@ -489,11 +603,13 @@ pub struct Engine {
     /// [`MODE_PEAK_HOLD`]: peak level per column and frames it has been held.
     peaks: [f32; IMG_W],
     held: [u32; IMG_W],
+    /// Colours of the [`Paint::Random`] user colours.
+    pub random: RandomColors,
 }
 
 impl Default for Engine {
     fn default() -> Self {
-        Self { analyzer: Analyzer::new(), phase: 0.0, peaks: [0.0; IMG_W], held: [0; IMG_W] }
+        Self { analyzer: Analyzer::new(), phase: 0.0, peaks: [0.0; IMG_W], held: [0; IMG_W], random: RandomColors::default() }
     }
 }
 
@@ -509,11 +625,16 @@ impl Engine {
     pub fn render(&mut self, st: &Settings) -> Image {
         self.phase = advance_phase(self.phase, st.speed);
         let blank = || vec![[0u8; 3]; IMG_W * IMG_H];
-        let back_colors = [[0, 0, 0], lerp([0, 0, 0], st.back_color, 0.5), st.back_color];
+        self.random.advance(st.speed);
+        let (phase, rnd) = (self.phase, &self.random);
         let back = if st.back_mode == MODE_CUSTOM_GRADIENT {
-            image(st.back_mode, st.back_brightness, self.phase, &back_colors)
+            // Background gradient: black at the bottom up to the user colour at the top.
+            Some(gradient_image(bright(st.back_brightness), |col| {
+                let c = resolve(&st.back_color, col, phase, rnd);
+                [[0, 0, 0], lerp([0, 0, 0], c, 0.5), c]
+            }))
         } else {
-            image(st.back_mode, st.back_brightness, self.phase, &[st.back_color; 3])
+            image(st.back_mode, st.back_brightness, phase, &[st.back_color; 3], rnd)
         }
         .unwrap_or_else(blank);
         let spec = self.analyzer.spec;
@@ -555,7 +676,7 @@ impl Engine {
                 back.iter().map(|&px| lerp(px, c, level)).collect()
             }
             _ => {
-                let fore = image(st.fore_mode, 100, self.phase, &st.fore_colors).unwrap_or_else(blank);
+                let fore = image(st.fore_mode, 100, self.phase, &st.fore_colors, &self.random).unwrap_or_else(blank);
                 compose(&spec, &fore, &back)
             }
         }
@@ -659,16 +780,17 @@ mod tests {
 
     #[test]
     fn every_mode_has_an_image() {
-        let c = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+        let c = [ColorSpec::solid([1, 2, 3]), ColorSpec::solid([4, 5, 6]), ColorSpec::solid([7, 8, 9])];
+        let rnd = RandomColors::default();
         for m in 0..MODE_COUNT {
-            assert!(image(m, 100, 0.0, &c).is_some(), "mode {m}");
+            assert!(image(m, 100, 0.0, &c, &rnd).is_some(), "mode {m}");
         }
-        assert!(image(MODE_COUNT, 100, 0.0, &c).is_none());
+        assert!(image(MODE_COUNT, 100, 0.0, &c, &rnd).is_none());
     }
 
     #[test]
     fn custom_colour_background_fills_every_key() {
-        let st = Settings { back_mode: MODE_CUSTOM_COLOR, back_color: [255, 128, 0], ..Settings::default() };
+        let st = Settings { back_mode: MODE_CUSTOM_COLOR, back_color: ColorSpec::solid([255, 128, 0]), ..Settings::default() };
         let (_, f) = render_with(0.0, &st);
         assert!(key_colors(&f).iter().flatten().all(|c| *c == [254, 127, 0]));
         // Half brightness halves it.
@@ -679,7 +801,7 @@ mod tests {
 
     #[test]
     fn custom_gradient_runs_low_to_high() {
-        let st = Settings { fore_mode: MODE_CUSTOM_GRADIENT, fore_colors: [[255, 0, 0], [0, 255, 0], [0, 0, 255]], ..Settings::default() };
+        let st = Settings { fore_mode: MODE_CUSTOM_GRADIENT, fore_colors: [ColorSpec::solid([255, 0, 0]), ColorSpec::solid([0, 255, 0]), ColorSpec::solid([0, 0, 255])], ..Settings::default() };
         let (_, f) = render_with(1.0, &st);
         assert_eq!(f[63 * IMG_W], [254, 0, 0], "bottom = low colour");
         let top = f[IMG_W]; // row 0 never lights (threshold 1.0)
@@ -731,6 +853,61 @@ mod tests {
         assert!(keys.iter().flatten().count() > 80);
         let first = keys.iter().flatten().next().copied().unwrap();
         assert!(keys.iter().flatten().all(|c| *c == first), "one colour everywhere");
+    }
+
+    /// Colours of key row 3 (one per key column) of a frame.
+    fn row_colors(f: &Image) -> Vec<Rgb> {
+        (0..KEY_COLUMNS).map(|c| f[sample_row(3) * IMG_W + sample_col(c)]).collect()
+    }
+
+    #[test]
+    fn random_colour_gives_columns_their_own_changing_colours() {
+        let st = Settings { back_mode: MODE_CUSTOM_COLOR, back_color: ColorSpec { paint: Paint::Random, rgb: [0; 3] }, ..Settings::default() };
+        let mut e = Engine::default();
+        let a = row_colors(&e.render(&st));
+        let distinct: std::collections::HashSet<Rgb> = a.iter().copied().collect();
+        assert!(distinct.len() > 10, "many different colours, got {}", distinct.len());
+        assert!(a.iter().all(|c| *c != [0, 0, 0]));
+        // They fade to new ones over time...
+        for _ in 0..60 {
+            e.render(&st);
+        }
+        assert_ne!(row_colors(&e.render(&st)), a);
+        // ...and hold still at speed 0.
+        let still = Settings { speed: 0.0, ..st };
+        let b = row_colors(&e.render(&still));
+        assert_eq!(row_colors(&e.render(&still)), b);
+    }
+
+    #[test]
+    fn rainbow_colour_spans_the_hues_and_scrolls() {
+        let st = Settings { back_mode: MODE_CUSTOM_COLOR, back_color: ColorSpec { paint: Paint::Rainbow, rgb: [0; 3] }, ..Settings::default() };
+        let mut e = Engine::default();
+        let a = row_colors(&e.render(&st));
+        // Left end red-ish, about a third across green-ish, two thirds blue-ish.
+        let dominant = |c: Rgb| (0..3).max_by_key(|&i| c[i]).unwrap();
+        assert_eq!(dominant(a[0]), 0);
+        assert_eq!(dominant(a[8]), 1);
+        assert_eq!(dominant(a[15]), 2);
+        assert_ne!(row_colors(&e.render(&st)), a, "scrolls with the phase");
+    }
+
+    #[test]
+    fn gradient_stops_can_be_random_or_rainbow() {
+        let st = Settings {
+            fore_mode: MODE_CUSTOM_GRADIENT,
+            fore_colors: [ColorSpec::solid([255, 0, 0]), ColorSpec::solid([255, 0, 0]), ColorSpec { paint: Paint::Rainbow, rgb: [0; 3] }],
+            ..Settings::default()
+        };
+        let (_, f) = render_with(1.0, &st);
+        // Bottom row: the solid red stop everywhere; top key row: the rainbow (differs by column).
+        assert!(row_colors_at(&f, 5).iter().all(|c| c[0] > 200 && c[2] < 60));
+        let top = row_colors_at(&f, 0);
+        assert_ne!(top[0], top[15]);
+    }
+
+    fn row_colors_at(f: &Image, key_row: usize) -> Vec<Rgb> {
+        (0..KEY_COLUMNS).map(|c| f[sample_row(key_row) * IMG_W + sample_col(c)]).collect()
     }
 
     #[test]

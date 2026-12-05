@@ -808,7 +808,10 @@ Host-computed frames sent with `0x20` (same builder path as 5.6, `crate::perkey`
   (spectrum-cycle bars, white cap on the highest key row reached, held 30 frames then falling 0.015 per frame),
   25 bass pulse (whole keyboard blends from the background to a slowly turning hue by the mean of the lowest
   48 columns); a speed slider (phase step = speed/100, 50 % = the original's fixed 500); both lists offer every
-  mode (original entries first) and the choices are saved in `%APPDATA%\ek375\music.json`. Still host-computed
+  mode (original entries first) and the choices are saved in `%APPDATA%\ek375\music.json`. Each user colour
+  is a `ColorSpec`: one colour, random colours (one vivid hue per key column, fading to a new set every
+  120 frames at the default speed, xorshift32 with a fixed seed) or a rainbow across the columns that scrolls
+  with the phase; gradient stops may mix the three kinds. Still host-computed
   `0x20` frames: nothing new is sent to the keyboard.
 * Rate: the original calls the frame at its 15 ms tick; the rebuild computes at 15 ms and queues `Action::Live`
   requests at most every 150 ms (`live.rs` coalesces/throttles; faster rate not verified for the real device).
