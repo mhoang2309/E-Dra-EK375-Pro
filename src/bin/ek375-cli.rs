@@ -39,9 +39,49 @@ fn main() {
             Some((h, m)) if h < 24 && m < 60 => sync_time(Some((h, m))),
             _ => usage(),
         },
+        ["set-effect", idx, rgb, dir] => match (idx.parse::<usize>(), u32::from_str_radix(rgb, 16), dir.parse::<u8>()) {
+            (Ok(i), Ok(c), Ok(d)) if i < ek375::lighting::EFFECTS.len() && d < 4 => set_effect(i, c, d),
+            _ => usage(),
+        },
         _ => usage(),
     };
     std::process::exit(code);
+}
+
+/// `set-effect <list index> <RRGGBB> <dir 0..3>`: one real `0x13` write (brightness 5, speed 3).
+fn set_effect(idx: usize, rgb: u32, dir: u8) -> i32 {
+    use ek375::lighting::{Direction, EffectConfig, EFFECTS};
+    let direction = [Direction::Right, Direction::Left, Direction::Up, Direction::Down][dir as usize];
+    let cfg = EffectConfig {
+        effect: EFFECTS[idx],
+        random_color: false,
+        rgb: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8],
+        brightness: 5,
+        speed: 3,
+        direction,
+    };
+    let transport = match HidTransport::open_target(target()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    for r in cfg.reports().unwrap() {
+        let end = r.iter().rposition(|b| *b != 0).map_or(4, |i| i + 1);
+        eprintln!("report: {:02X?}", &r[..end]);
+    }
+    let mut device = Device::new(transport);
+    match device.set_effect(&cfg) {
+        Ok(()) => {
+            println!("effect {:?} sent", cfg.effect);
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }
 
 /// `watch-colors [--interval-ms N] [--seconds S]`: read-only poll of `0xF5`,
