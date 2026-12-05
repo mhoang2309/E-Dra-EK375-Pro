@@ -96,7 +96,6 @@ pub(crate) fn canvas(ui: &mut Ui, s: &Shared, st: &mut Common, view: &KeyboardVi
             st.sync_checks();
         }
     }
-    marquee(ui, st, view);
     if st.colors.iter().any(|c| c.is_some()) {
         let cols: Vec<[u8; 3]> = st.colors.iter().map(|c| c.unwrap_or([0, 0, 0])).collect();
         key_colors::paint_colors(ui, s, &cols);
@@ -107,6 +106,8 @@ pub(crate) fn canvas(ui: &mut Ui, s: &Shared, st: &mut Common, view: &KeyboardVi
         let r = view.rect_to_screen(key_colors::key_rect(k)).expand(1.0);
         ui.painter().rect_stroke(r, 3.0, Stroke::new(2.0_f32, Color32::WHITE));
     }
+    // Last, so the box is drawn over the recoloured keyboard render.
+    marquee(ui, st, view);
 }
 
 /// Drag a box over the keyboard to select every key it touches (added to the selection; with
@@ -115,7 +116,8 @@ fn marquee(ui: &mut Ui, st: &mut Common, view: &KeyboardView) {
     let resp = &view.response;
     let mid = Id::new("kbd_marquee");
     if resp.drag_started() {
-        if let Some(p) = resp.interact_pointer_pos() {
+        // Start at the press point (egui reports the drag only after a few pixels of movement).
+        if let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
             ui.data_mut(|d| d.insert_temp(mid, (p, p)));
         }
     }
@@ -135,12 +137,17 @@ fn marquee(ui: &mut Ui, st: &mut Common, view: &KeyboardView) {
         return;
     }
     ui.data_mut(|d| d.insert_temp(mid, (a, b)));
-    let p = ui.painter();
+    // Foreground layer: nothing painted later this frame can cover the box.
+    let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, mid));
+    let off = ui.input(|i| i.modifiers.command);
+    let mark = if off { Color32::from_rgb(0xD0, 0x30, 0x30) } else { Color32::WHITE };
     for &k in &hits {
-        p.rect_stroke(view.rect_to_screen(key_colors::key_rect(k)).expand(1.0), 3.0, Stroke::new(1.0_f32, Color32::from_white_alpha(160)));
+        p.rect_stroke(view.rect_to_screen(key_colors::key_rect(k)).expand(1.0), 3.0, Stroke::new(2.0_f32, mark));
     }
-    p.rect_filled(area, 0.0, Color32::from_rgba_unmultiplied(227, 90, 0, 40));
-    p.rect_stroke(area, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0xE3, 0x5A, 0x00)));
+    p.rect_filled(area, 0.0, Color32::from_rgba_unmultiplied(227, 90, 0, 60));
+    p.rect_stroke(area, 0.0, Stroke::new(2.0_f32, Color32::from_rgb(0xFF, 0x7A, 0x1A)));
+    // Start point marker.
+    p.circle_filled(a, 3.5, Color32::from_rgb(0xFF, 0x7A, 0x1A));
 }
 
 fn profile_list(ui: &mut Ui, s: &Shared, id: Id, st: &mut Common) {
@@ -326,11 +333,11 @@ mod tests {
     use super::*;
     use eframe::egui::{Event, PointerButton, Pos2, RawInput};
 
-    fn frame(ctx: &egui::Context, shared: &mut Shared, events: Vec<Event>) {
+    fn frame(ctx: &egui::Context, shared: &mut Shared, events: Vec<Event>) -> egui::FullOutput {
         let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0))), events, ..Default::default() };
-        let _ = ctx.run(input, |ctx| {
+        ctx.run(input, |ctx| {
             egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| show(ui, shared));
-        });
+        })
     }
 
     fn button(pos: Pos2, pressed: bool) -> Event {
@@ -350,10 +357,19 @@ mod tests {
         let (a, b) = (pos2(410.0, 140.0), pos2(600.0, 165.0));
         frame(&ctx, &mut shared, vec![Event::PointerMoved(a)]);
         frame(&ctx, &mut shared, vec![button(a, true)]);
+        let mut drawn = false;
         for i in 1..=6 {
             let p = a + (b - a) * (i as f32 / 6.0);
-            frame(&ctx, &mut shared, vec![Event::PointerMoved(p)]);
+            let out = frame(&ctx, &mut shared, vec![Event::PointerMoved(p)]);
+            // The box is drawn on its own foreground layer, starting at the press point.
+            if i == 6 {
+                // ...and above every image (the keyboard render) of the frame.
+                let boxed = out.shapes.iter().rposition(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.rect.min == a && r.rect.max == b));
+                let last_image = out.shapes.iter().rposition(|c| matches!(&c.shape, egui::Shape::Mesh(_)));
+                drawn = matches!((boxed, last_image), (Some(bx), Some(im)) if bx > im);
+            }
         }
+        assert!(drawn, "selection box from the press point to the pointer is drawn while dragging");
         frame(&ctx, &mut shared, vec![button(b, false)]);
         frame(&ctx, &mut shared, vec![]);
         let st = state(&ctx);
