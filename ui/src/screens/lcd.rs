@@ -635,7 +635,11 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     }
     for (i, &x) in ITEM_X.iter().enumerate() {
         // Screenshot mode keeps the reference layout (frames 0,1,2,2); live mode scrolls.
-        let n = if s.frozen { i.min(STRIP_FRAMES - 1) } else { (st.base + i).min(nframes - 1) };
+        // Slots past the last frame stay empty (a one-frame image shows one item).
+        if !s.frozen && st.base + i >= nframes {
+            break;
+        }
+        let n = if s.frozen { i.min(STRIP_FRAMES - 1) } else { st.base + i };
         let sel = if s.frozen { i == st.selected } else { n == st.selected };
         let rect = if sel { Rect::from_min_size(pos2(x, 540.0), vec2(184.0, 108.0)) } else { Rect::from_min_size(pos2(x, 540.0), vec2(182.0, 106.0)) };
         let r = ui.interact(rect.intersect(strip_clip), id.with(("item", i)), Sense::click());
@@ -685,6 +689,8 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
             }
         }
     }
+    #[cfg(test)]
+    STRIP_PROBE.with(|c| c.set(if s.frozen { ITEM_X.len() } else { nframes.saturating_sub(st.base).min(ITEM_X.len()) }));
     // Scrollbar: a 100 px thumb on a 305..925 track; drag it or click the track to jump.
     const TRACK_X0: f32 = 305.0;
     const TRACK_X1: f32 = 925.0;
@@ -1120,6 +1126,8 @@ thread_local! {
     static DOC_PROBE: std::cell::RefCell<Option<Arc<Mutex<Doc>>>> = const { std::cell::RefCell::new(None) };
     /// Number of cards in the animation list of the latest frame, for the tests.
     static CARDS_PROBE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Filmstrip items drawn in the latest frame, for the tests.
+    static STRIP_PROBE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1226,6 +1234,8 @@ mod tests {
         assert!(px(80, 48)[0] > 180 && px(80, 48)[1] < 60);
         assert_eq!(px(2, 48), vec![0, 0, 0]);
         drop(d);
+        // A one-frame image fills one filmstrip slot, not all four.
+        assert_eq!(STRIP_PROBE.with(|c| c.get()), 1);
         // "Xóa" removes the selected card; the previous card (the JPG) is selected next.
         let probe_cards = || CARDS_PROBE.with(|c| c.get());
         let n = probe_cards();
