@@ -7,4 +7,5 @@ pub mod radio_list;
 pub mod skin;
 pub mod slider;
 pub mod swatches;
+pub mod tip;
 pub mod lcd_gif;

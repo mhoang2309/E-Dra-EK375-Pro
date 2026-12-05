@@ -213,7 +213,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     }
 
     // Left: toolbar (on the chrome panel) and profile list body.
-    let tb = skin::profile_toolbar(ui, s, pos2(101.0, 70.0), Backdrop::Panel(51));
+    let tb = skin::profile_toolbar(ui, s, pos2(101.0, 70.0), Backdrop::Panel(51), [100, 101, 102, 103, 104]);
     s.tint(&p, Rect::from_min_max(pos2(71.0, 100.0), pos2(290.0, 719.0)), 91);
     let items = if st.names.is_empty() { vec![DEFAULT_PROFILE.to_owned()] } else { st.names.clone() };
     if radio_list::list(ui, s, id.with("profiles"), pos2(71.0, 100.0), 219.0, &items, &mut st.profile, Color32::from_gray(0x5C)) {

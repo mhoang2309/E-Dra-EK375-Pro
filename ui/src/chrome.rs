@@ -60,10 +60,29 @@ pub fn window_buttons(ui: &mut Ui, s: &Shared, min: &Baked, close: &Baked) {
     for (id, sprite, is_close) in [("min", min, false), ("close", close, true)] {
         let resp = ui.interact(sprite.rect.expand(4.0), ui.id().with(id), Sense::click());
         sprite.paint(ui.painter(), if s.hovered(&resp) { state::HOVER } else { state::NORMAL });
+        // 2 "Đóng cửa sổ", 3 "thu nhỏ cửa sổ".
+        crate::widgets::tip::show(ui, s, &resp, &crate::widgets::tip::capitalized(&crate::strings::kb(if is_close { 2 } else { 3 })));
         if resp.clicked() {
             ctx.send_viewport_cmd(if is_close { egui::ViewportCommand::Close } else { egui::ViewportCommand::Minimized(true) });
         }
     }
+}
+
+/// Tooltip of a rail tab, from the original's strings (home = 27 "Quay lại trang chủ").
+fn rail_tip(screen: Option<Screen>) -> String {
+    use crate::strings::kb;
+    let s = match screen {
+        None => kb(27),
+        Some(Screen::CustomKey) => kb(28),
+        Some(Screen::Macro) => kb(29),
+        Some(Screen::LightEffect) => kb(22),
+        Some(Screen::Lcd) => kb(801).trim_end_matches(':').to_owned(),
+        Some(Screen::CustomLightingMode) => kb(31),
+        Some(Screen::CustomLighting) => kb(25),
+        Some(Screen::Music) => kb(665),
+        Some(Screen::Settings) => kb(26),
+    };
+    crate::widgets::tip::capitalized(&s)
 }
 
 /// Icon-only navigation rail. `current` is the highlighted screen (None on the start screen).
@@ -81,6 +100,7 @@ pub fn rail(ui: &mut Ui, s: &Shared, current: Option<Screen>) -> Option<Nav> {
             state::NORMAL
         };
         sprite.paint(ui.painter(), frame);
+        crate::widgets::tip::show(ui, s, &resp, &rail_tip(screen));
         if resp.clicked() {
             nav = Some(screen.map_or(Nav::Home, Nav::Go));
         }

@@ -139,7 +139,8 @@ pub fn restore_bkg(painter: &Painter, assets: &Assets, rect: Rect) {
 
 /// Profile toolbar (add / delete / rename / import / export, 20x20 icons, 35px pitch) whose first
 /// icon has its top-left at `origin`. Returns the index of the clicked icon.
-pub fn profile_toolbar(ui: &mut egui::Ui, s: &crate::screens::Shared, origin: Pos2, bd: Backdrop) -> Option<usize> {
+/// `tips`: string ids of the five tooltips (add, delete, rename, import, export).
+pub fn profile_toolbar(ui: &mut egui::Ui, s: &crate::screens::Shared, origin: Pos2, bd: Backdrop, tips: [u32; 5]) -> Option<usize> {
     let icons: [&[u8]; 5] = [skin!("imgbtn_add.png"), skin!("imgbtn_del.png"), skin!("imgbtn_edit.png"), skin!("imgbtn_import.png"), skin!("imgbtn_export.png")];
     let names = ["imgbtn_add", "imgbtn_del", "imgbtn_edit", "imgbtn_import", "imgbtn_export"];
     let mut clicked = None;
@@ -149,6 +150,7 @@ pub fn profile_toolbar(ui: &mut egui::Ui, s: &crate::screens::Shared, origin: Po
         let frame = if s.hovered(&resp) { 1 } else { 0 };
         let tex = sprite(ui.ctx(), &s.assets, names[i], icons[i], 20, frame, (pos.x as i32, pos.y as i32), bd);
         paint(ui.painter(), &tex, pos);
+        crate::widgets::tip::show(ui, s, &resp, &crate::strings::kb(tips[i]));
         if resp.clicked() {
             clicked = Some(i);
         }

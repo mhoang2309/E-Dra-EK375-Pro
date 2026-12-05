@@ -141,6 +141,8 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         for (i, icon) in icons.iter().enumerate() {
             let hit = ui.interact(icon.rect, ui.id().with(("music_icon", i)), Sense::click());
             icon.paint(ui.painter(), if s.hovered(&hit) { state::HOVER } else { state::NORMAL });
+            // 100 "Thêm gói cấu hình", 101 "Xóa gói cấu hình", 102 "Đổi tên".
+            crate::widgets::tip::show(ui, s, &hit, &kb([100u32, 101, 102][i]));
         }
     });
 

@@ -259,6 +259,13 @@ fn gradient_quad(p: &Painter, r: Rect, c: [Color32; 4]) {
     p.add(Shape::mesh(m));
 }
 
+/// "?" button: the original's help lines (850..=852) as a tooltip.
+fn help_tip(ui: &Ui, s: &Shared, id: egui::Id, at: egui::Pos2) {
+    let r = ui.interact(Rect::from_min_size(at, vec2(21.0, 21.0)), id, Sense::hover());
+    let lines: Vec<String> = (850..=852).map(kb).collect();
+    crate::widgets::tip::show(ui, s, &r, &lines.join("\n"));
+}
+
 fn text(p: &Painter, pos: egui::Pos2, a: Align2, s: &str, font: egui::FontId, c: Color32, bd: Backdrop) {
     gditext::text(p, pos, a, s, font, c, bd);
 }
@@ -332,6 +339,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     let hdr = theme::semibold(16.0);
     text(&p, pos2(73.0, 74.0), Align2::LEFT_CENTER, &kb(801).replace(" LED:", ""), hdr.clone(), white, Backdrop::Panel(PANEL_ALPHA));
     img(&p, &tex.help, Rect::from_min_size(pos2(259.0, 65.0), vec2(21.0, 21.0)), None, white);
+    help_tip(ui, s, id.with("help_left"), pos2(259.0, 65.0));
 
     let card = Rect::from_min_size(pos2(85.0, 111.0), vec2(175.0, 131.0));
     img(&p, &tex.card_hover, card, None, white);
@@ -377,6 +385,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     p.line_segment([pos2(640.5, 66.0), pos2(640.5, 85.0)], Stroke::new(1.0, white));
     text(&p, pos2(649.0, 75.0), Align2::LEFT_CENTER, &kb(809), if st.preview { theme::regular(16.5) } else { tb }, if st.preview { ACCENT } else { white }, Backdrop::Panel(PANEL_ALPHA));
     img(&p, &tex.help, Rect::from_min_size(pos2(884.0, 65.0), vec2(21.0, 21.0)), None, white);
+    help_tip(ui, s, id.with("help_center"), pos2(884.0, 65.0));
 
     // ---- Canvas -------------------------------------------------------------------------
     let shown_idx = if st.preview { st.canvas.cur } else { st.selected }.min(nframes - 1);
@@ -468,7 +477,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                     st.selected = n;
                     st.edit_delay = Some((n, tex.delays[n].to_string()));
                 }
-                br.on_hover_text(kb(807));
+                crate::widgets::tip::show(ui, s, &br, &kb(807));
             }
         }
     }
@@ -515,6 +524,10 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     p.rect_filled(fs, 0.0, Color32::from_gray(48));
     text(&p, fs.center(), Align2::CENTER_CENTER, &st.font_size.to_string(), theme::semibold(16.0), Color32::from_gray(0x80), Backdrop::Flat([48; 3]));
     for (i, cx) in [747.0, 777.0, 806.0, 836.0, 868.0, 898.0].iter().enumerate() {
+        // Tooltips: 813 add text, 815 copy previous frame, 816 brush, 885 undo, 817 eraser, 818 delete frame.
+        let tip_r = Rect::from_center_size(pos2(*cx, 697.5), vec2(26.0, 26.0));
+        let tip_resp = ui.interact(tip_r, id.with(("edit_icon", i)), Sense::hover());
+        crate::widgets::tip::show(ui, s, &tip_resp, &kb([813, 815, 816, 885, 817, 818][i]));
         let t = &tex.edit_icons[i];
         let w = t.size()[0] as f32 / 4.0;
         let ir = Rect::from_center_size(pos2(*cx, 697.5), vec2(w, t.size()[1] as f32));
@@ -591,6 +604,10 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     for (i, (y, h, label, enabled, solid)) in btns.iter().enumerate() {
         let r = Rect::from_min_size(pos2(if *solid { 961.0 } else { 960.0 }, *y), vec2(if *solid { 213.0 } else { 215.0 }, *h));
         let resp = ui.interact(r, id.with(("btn", i)), Sense::click());
+        if i == 3 {
+            // 848 "Lưu dữ liệu và tải lên ảnh động khởi động".
+            crate::widgets::tip::show(ui, s, &resp, &kb(848));
+        }
         // "Hiệu chỉnh thời gian" (kb 827): sync the keyboard clock (0x28) via the device service.
         if i == 0 && resp.clicked() && !s.frozen {
             crate::live::send(crate::live::DeviceCmd::SyncTime(None));

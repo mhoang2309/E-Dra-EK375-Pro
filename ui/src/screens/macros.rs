@@ -493,6 +493,8 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                 icon_click = Some(i);
             }
             icon.paint(ui.painter(), if s.hovered(&hit) { state::HOVER } else { 3 });
+            // 512 "Xóa", 526 "Di chuyển lên", 527 "Di chuyển xuống".
+            crate::widgets::tip::show(ui, s, &hit, &crate::strings::kb([512u32, 526, 527][i]));
         }
     });
     if let (Some(i), Some(e)) = (icon_click, st.ev) {
