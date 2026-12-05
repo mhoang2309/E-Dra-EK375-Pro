@@ -13,6 +13,9 @@ chỉ cần chạy EK375.exe.
    - "Keyboard connected": đã kết nối.
    - "No keyboard": chưa thấy bàn phím. Ứng dụng tự thử lại mỗi 2 giây.
    Ứng dụng chỉ tìm bàn phím cắm cáp, không dùng đầu thu 2.4G.
+   Khi chưa có bàn phím, màn hình đầu hiện bàn phím đen trắng và không bấm vào được.
+   Khi đã kết nối, bấm vào hình bàn phím để vào các trang chỉnh sửa. Rút cáp thì
+   ứng dụng quay về màn hình đầu.
 4. Chỉ chạy được một cửa sổ cùng lúc. Mở lần thứ hai sẽ đưa cửa sổ đang chạy
    lên trước (hoặc hiện thông báo nếu không tìm thấy cửa sổ đó).
 

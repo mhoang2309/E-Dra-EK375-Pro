@@ -6,13 +6,15 @@
 #   tools\build-app.ps1 -Install      build, then install to %LOCALAPPDATA%\Programs\EK375
 #                                     and create Start Menu + Desktop shortcuts
 #   tools\build-app.ps1 -Uninstall    remove the installed copy and its shortcuts
+#   tools\build-app.ps1 -CloseRunning close a running EK375.exe that blocks the build first
 #
 # Settings in %APPDATA%\ek375 are never touched by the script.
 
 param(
     [switch]$Install,
     [switch]$Uninstall,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$CloseRunning
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,10 +45,28 @@ function Invoke-Cargo {
     if ($code -ne 0) { throw "cargo $($args -join ' ') failed (exit $code)" }
 }
 
-function Stop-IfRunning {
-    if (Get-Process -Name 'EK375' -ErrorAction SilentlyContinue) {
-        throw 'EK375.exe is running. Close it first, then run this script again.'
+function Get-AppProcess([string]$dir) {
+    # Only a copy started from $dir locks the files this script replaces.
+    $full = [IO.Path]::GetFullPath($dir).TrimEnd('\') + '\'
+    Get-Process -Name 'EK375' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith($full, [StringComparison]::OrdinalIgnoreCase) }
+}
+
+function Stop-IfRunning([string]$dir) {
+    $running = @(Get-AppProcess $dir)
+    if ($running.Count -eq 0) { return }
+    if ($CloseRunning) {
+        foreach ($p in $running) {
+            Write-Host "Closing EK375.exe (PID $($p.Id), $($p.Path))"
+            # Ask the window to close first so the app can finish what it is sending.
+            [void]$p.CloseMainWindow()
+            if (-not $p.WaitForExit(5000)) { Stop-Process -Id $p.Id -Force; $p.WaitForExit(5000) | Out-Null }
+        }
+        return
     }
+    $list = ($running | ForEach-Object { "  PID $($_.Id): $($_.Path)" }) -join "`n"
+    throw ("EK375.exe is still running from the folder this script replaces:`n$list`n" +
+           "Close the app window (or: Stop-Process -Id <PID>), or rerun with -CloseRunning to close it automatically.")
 }
 
 function Remove-Shortcuts {
@@ -57,7 +77,7 @@ function Remove-Shortcuts {
 
 # ---- Uninstall (does not need a build) -------------------------------------------------------
 if ($Uninstall) {
-    Stop-IfRunning
+    Stop-IfRunning $installDir
     Remove-Shortcuts
     if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
     Write-Host "Uninstalled from $installDir. Settings in %APPDATA%\ek375 were kept."
@@ -103,7 +123,7 @@ if (-not (Test-Path $built)) { throw "Build output missing: $built" }
 
 # ---- dist\EK375 ------------------------------------------------------------------------------
 Write-Step 'Packaging dist\EK375'
-if (Test-Path $appDir) { Stop-IfRunning; Remove-Item $appDir -Recurse -Force }
+if (Test-Path $appDir) { Stop-IfRunning $appDir; Remove-Item $appDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $appDir | Out-Null
 Copy-Item $built (Join-Path $appDir $exeName)
 
@@ -127,7 +147,7 @@ Get-ChildItem $appDir, $zip | ForEach-Object {
 # ---- Install ---------------------------------------------------------------------------------
 if ($Install) {
     Write-Step 'Install'
-    Stop-IfRunning
+    Stop-IfRunning $installDir
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
     Copy-Item (Join-Path $appDir '*') $installDir -Force
     $shell = New-Object -ComObject WScript.Shell

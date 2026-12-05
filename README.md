@@ -76,11 +76,14 @@ File chạy:
 - `ui\target\release\ek375-ui.exe`
 
 ### Bản desktop để phát hành (`tools\build-app.ps1`)
+Hướng dẫn đầy đủ (chuẩn bị máy, các tuỳ chọn, kiểm tra gói, ra phiên bản, lỗi thường gặp):
+**[docs/BUILD.md](docs/BUILD.md)**.
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\build-app.ps1              # test + build release + đóng gói
 powershell -ExecutionPolicy Bypass -File tools\build-app.ps1 -SkipTests   # bỏ qua test
 powershell -ExecutionPolicy Bypass -File tools\build-app.ps1 -Install     # cài vào %LOCALAPPDATA%\Programs\EK375 + lối tắt
 powershell -ExecutionPolicy Bypass -File tools\build-app.ps1 -Uninstall   # gỡ bản đã cài và lối tắt
+powershell -ExecutionPolicy Bypass -File tools\build-app.ps1 -CloseRunning # tự đóng EK375.exe đang chạy từ dist\EK375
 ```
 Script kiểm tra `cargo` và thư mục `E-Dra EK375Pro Driver/`, chạy test của thư viện và `ui/`,
 build `ui` ở chế độ release, rồi tạo:
@@ -134,8 +137,11 @@ cd ui
 cargo run --release                     # mở app (mặc định tiếng Việt)
 cargo run --release -- --lang 1033      # mở bằng tiếng Anh
 ```
-Mã ngôn ngữ (LCID): `1066` tiếng Việt, `1033` tiếng Anh, `2052` Trung giản thể,
-`1028` Trung phồn thể. Khi app đang chạy, nhấn **Ctrl+L** để đổi ngôn ngữ.
+Mã ngôn ngữ (LCID): `1066` tiếng Việt, `1033` tiếng Anh. Khi app đang chạy, nhấn **Ctrl+L**
+để đổi ngôn ngữ (hoặc chọn ở trang Cài đặt; lựa chọn được lưu).
+
+Không có bàn phím thì app ở lại màn hình đầu (bàn phím đen trắng, không bấm được), giống app gốc.
+Dùng `--no-device` để vào các trang mà không cần bàn phím.
 
 ---
 
