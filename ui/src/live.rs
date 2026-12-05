@@ -54,6 +54,12 @@ pub const SYSTEM_SETTINGS_REAL_SEND: bool = false;
 /// `LCDViewList::GetCurSel() + 1` for the time record: the LCD screen shows one selected view.
 pub const LCD_VIEW_BYTE: u8 = 1;
 
+/// `EK375_DRY_RUN` explicitly set to a "dry-run on" value.
+fn env_forces_dry_run() -> bool {
+    std::env::var("EK375_DRY_RUN")
+        .map_or(false, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
 /// Is dry-run on? (`EK375_DRY_RUN=0|false|off` disables, anything else non-empty enables.)
 pub fn dry_run() -> bool {
     match std::env::var("EK375_DRY_RUN") {
@@ -138,6 +144,22 @@ impl DeviceCmd {
             DeviceCmd::MacroUpload(_) => false,
             DeviceCmd::SystemSettings(_) => !SYSTEM_SETTINGS_REAL_SEND,
             DeviceCmd::LcdUpload(_) => !LCD_UPLOAD_REAL_SEND,
+        }
+    }
+
+    /// Commands confirmed on the real keyboard (time sync, lighting effect, custom lighting): they
+    /// always reach the keyboard; only an explicit `EK375_DRY_RUN=1` holds them back. The
+    /// screen 09 switch still guards the risky ones (key map, macros).
+    fn hardware_verified(&self) -> bool {
+        matches!(self, DeviceCmd::SyncTime(_) | DeviceCmd::SetEffect(_) | DeviceCmd::PerKey(_))
+    }
+
+    /// Effective dry-run for this command.
+    fn is_dry(&self, global_dry: bool) -> bool {
+        if self.hardware_verified() {
+            env_forces_dry_run()
+        } else {
+            global_dry || self.forces_dry_run()
         }
     }
 
@@ -267,7 +289,7 @@ impl Live {
         });
         let _ = SERVICE.set(live.clone());
         if live.dry_run.load(Ordering::Relaxed) {
-            eprintln!("device: DRY-RUN on, no write reaches the keyboard (EK375_DRY_RUN=0 to send)");
+            eprintln!("device: DRY-RUN on for key map / macros / settings / LCD upload (EK375_DRY_RUN=0 to send); lighting and time sync are sent");
         }
         let l = live.clone();
         std::thread::Builder::new().name("ek375-device".into()).spawn(move || run(l, ctx, rx)).expect("spawn device thread");
@@ -396,7 +418,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn run_command(live: &Live, ctx: &egui::Context, dev: &mut Link, id: u64, cmd: &DeviceCmd) -> bool {
     let name = cmd.name();
-    let dry = live.dry_run.load(Ordering::Relaxed) || cmd.forces_dry_run();
+    let dry = cmd.is_dry(live.dry_run.load(Ordering::Relaxed));
     dev.transport_mut().set_dry_run(dry);
     let res = cmd.run(dev);
     dev.transport_mut().set_dry_run(live.dry_run.load(Ordering::Relaxed));
@@ -466,7 +488,7 @@ fn run(live: Arc<Live>, ctx: egui::Context, rx: Receiver<(u64, DeviceCmd)>) {
             if matches!(cmd, DeviceCmd::PerKey(_)) {
                 last_perkey = Some(Instant::now());
             }
-            if live.dry_run.load(Ordering::Relaxed) || cmd.forces_dry_run() {
+            if cmd.is_dry(live.dry_run.load(Ordering::Relaxed)) {
                 eprintln!("dry-run {}: report sequence follows", cmd.name());
             }
             let failed = run_command(&live, &ctx, dev.as_mut().unwrap(), id, &cmd);
