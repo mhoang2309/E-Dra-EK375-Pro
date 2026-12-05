@@ -43,6 +43,10 @@ fn main() {
             (Ok(i), Ok(c), Ok(d)) if i < ek375::lighting::EFFECTS.len() && d < 4 => set_effect(i, c, d),
             _ => usage(),
         },
+        ["paint", kind, keys, rgb] => match (u32::from_str_radix(rgb, 16), keys.split(',').map(|k| k.parse::<usize>()).collect::<Result<Vec<_>, _>>()) {
+            (Ok(c), Ok(ks)) if matches!(*kind, "table" | "live") && ks.iter().all(|&k| k < ek375::perkey::KEY_COUNT) => paint(kind == &"table", &ks, c),
+            _ => usage(),
+        },
         ["perkey-bench", n] => match n.parse::<usize>() {
             Ok(n) if n > 0 => perkey_bench(n),
             _ => usage(),
@@ -50,6 +54,36 @@ fn main() {
         _ => usage(),
     };
     std::process::exit(code);
+}
+
+/// `paint <table|live> <k1,k2,..> <RRGGBB>`: colour these keys (`PHYSICAL_KEYS` indices), the
+/// rest unlit, with the `0x23` table + custom selector (`table`) or one `0x20` frame (`live`).
+fn paint(table: bool, keys: &[usize], rgb: u32) -> i32 {
+    use ek375::perkey::{Action, Kind, Request, KEY_COUNT};
+    let transport = match HidTransport::open_target(target()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mut device = Device::new(transport);
+    let mut colors = [None; KEY_COUNT];
+    for &k in keys {
+        colors[k] = Some([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]);
+    }
+    let kind = if table { Kind::CustomTable } else { Kind::PerKey };
+    let action = if table { Action::Apply } else { Action::Live };
+    match device.set_per_key(&Request { kind, action, colors }) {
+        Ok(()) => {
+            println!("sent");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }
 
 /// `perkey-bench N`: N real `0x20` frames (a lit column sweeping the keys) as fast as the
