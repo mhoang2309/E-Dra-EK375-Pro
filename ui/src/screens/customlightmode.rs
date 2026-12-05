@@ -154,34 +154,50 @@ fn dotted_rect(p: &egui::Painter, r: Rect, c: Color32) {
     }
 }
 
-/// Drag a box over the keyboard to select every key it touches (added to the selection; with
-/// Ctrl held the touched keys are deselected instead). While dragging, returns the touched keys
-/// and whether they are being deselected, so the caller previews the selection.
+/// Where a drag box may start: the whole area around the keyboard (below the title band, right
+/// of the left panel, above the colour panel), as in the original.
+const MARQUEE_ZONE: Rect = Rect { min: pos2(292.0, 62.0), max: pos2(1190.0, 428.0) };
+/// The select-all / digits / WASD row inside that zone stays clickable.
+const CHECK_ROW: Rect = Rect { min: pos2(395.0, 90.0), max: pos2(720.0, 120.0) };
+/// Pointer travel (px) before a press becomes a drag box (a shorter press is a key click).
+const DRAG_START: f32 = 6.0;
+
+/// Drag a box (starting anywhere in [`MARQUEE_ZONE`], on or off the keyboard) to select every key
+/// it touches (added to the selection; with Ctrl held the touched keys are deselected instead).
+/// While dragging, returns the touched keys and whether they are being deselected, so the caller
+/// previews the selection. Driven by raw pointer input so it does not depend on which widget is
+/// under the press point.
 fn marquee(ui: &mut Ui, st: &mut Common, view: &KeyboardView) -> Option<(Vec<usize>, bool)> {
-    let resp = &view.response;
     let mid = Id::new("kbd_marquee");
-    if resp.drag_started() {
-        // Start at the press point (egui reports the drag only after a few pixels of movement).
-        if let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()) {
-            ui.data_mut(|d| d.insert_temp(mid, (p, p)));
+    // State: (press point, active = moved past DRAG_START).
+    let (pressed, down, pos, origin) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos(), i.pointer.press_origin()));
+    if pressed {
+        if let Some(o) = origin.or(pos).filter(|o| MARQUEE_ZONE.contains(*o) && !CHECK_ROW.contains(*o)) {
+            ui.data_mut(|d| d.insert_temp(mid, (o, false)));
         }
     }
-    let (a, mut b) = ui.data(|d| d.get_temp::<(egui::Pos2, egui::Pos2)>(mid))?;
-    if let Some(p) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
-        b = p;
+    let (a, mut active) = ui.data(|d| d.get_temp::<(egui::Pos2, bool)>(mid))?;
+    let b = pos.unwrap_or(a);
+    if !active && b.distance(a) >= DRAG_START {
+        active = true;
     }
     let area = Rect::from_two_pos(a, b);
     let hits: Vec<usize> = (0..KEY_COUNT).filter(|&k| view.rect_to_screen(key_colors::key_rect(k)).intersects(area)).collect();
     let off = ui.input(|i| i.modifiers.command);
-    if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
-        for k in hits {
-            st.sel[k] = !off;
+    if !down {
+        if active {
+            for k in hits {
+                st.sel[k] = !off;
+            }
+            st.sync_checks();
         }
-        st.sync_checks();
-        ui.data_mut(|d| d.remove::<(egui::Pos2, egui::Pos2)>(mid));
+        ui.data_mut(|d| d.remove::<(egui::Pos2, bool)>(mid));
         return None;
     }
-    ui.data_mut(|d| d.insert_temp(mid, (a, b)));
+    ui.data_mut(|d| d.insert_temp(mid, (a, active)));
+    if !active {
+        return None;
+    }
     // The original's drag box: 1 px dotted #4CFE29, no fill, on top of everything.
     let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, mid));
     dotted_rect(&p, area, Color32::from_rgb(0x4C, 0xFE, 0x29));
@@ -385,9 +401,38 @@ mod tests {
         ctx.data_mut(|d| d.get_temp::<Common>(Id::new("screen_customlightmode"))).unwrap()
     }
 
+    /// Press at , move to  in steps, release.
+    fn drag(ctx: &egui::Context, shared: &mut Shared, a: Pos2, b: Pos2) {
+        frame(ctx, shared, vec![Event::PointerMoved(a)]);
+        frame(ctx, shared, vec![button(a, true)]);
+        for i in 1..=6 {
+            frame(ctx, shared, vec![Event::PointerMoved(a + (b - a) * (i as f32 / 6.0))]);
+        }
+        frame(ctx, shared, vec![button(b, false)]);
+        frame(ctx, shared, vec![]);
+    }
+
+    #[test]
+    fn drag_box_can_start_outside_the_keyboard() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut shared = Shared::new(&ctx, false);
+        frame(&ctx, &mut shared, vec![]);
+        // From the empty area left of / above the keyboard render (it starts at 345,120).
+        drag(&ctx, &mut shared, pos2(300.0, 70.0), pos2(600.0, 165.0));
+        let st = state(&ctx);
+        let sel: Vec<usize> = (0..KEY_COUNT).filter(|&k| st.sel[k]).collect();
+        assert_eq!(sel, vec![0, 1, 2, 3, 4]);
+        // A press on the checkbox row is not a drag start.
+        drag(&ctx, &mut shared, pos2(450.0, 100.0), pos2(700.0, 260.0));
+        let st = state(&ctx);
+        assert_eq!((0..KEY_COUNT).filter(|&k| st.sel[k]).count(), 5);
+    }
+
     #[test]
     fn drag_box_selects_keys_and_same_colour_swatch_paints_them() {
         let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
         let mut shared = Shared::new(&ctx, false);
         frame(&ctx, &mut shared, vec![]);
         // Box over Esc and F1..F4 (image row y 25..55, keyboard at 345,120).
