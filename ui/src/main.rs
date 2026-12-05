@@ -30,6 +30,7 @@ mod prefs;
 mod screens;
 mod strings;
 mod theme;
+mod tray;
 mod widgets;
 
 use chrome::{Nav, WIN_H, WIN_W};
@@ -60,6 +61,8 @@ struct App {
     shot: Option<Shot>,
     /// Device link (only with `--live`).
     live: Option<std::sync::Arc<live::Live>>,
+    /// Tray / menu-bar icon (normal runs only): closing the window hides it there.
+    _tray: Option<tray::Tray>,
 }
 
 impl App {
@@ -73,7 +76,13 @@ impl App {
         // asked (`--live`), so plain `--screenshot` output never depends on a keyboard.
         let run_service = !no_device && (shot.is_none() || live_hz.is_some());
         let live = run_service.then(|| live::Live::spawn(cc.egui_ctx.clone(), live_hz.unwrap_or(10)));
-        Self { shared: Shared::new(&cc.egui_ctx, shot.is_some()), started, screen, shot, live }
+        let tray = if shot.is_none() {
+            let (open, exit) = tray::labels();
+            tray::install(cc, &strings::app_title(), open, exit)
+        } else {
+            None
+        };
+        Self { shared: Shared::new(&cc.egui_ctx, shot.is_some()), started, screen, shot, live, _tray: tray }
     }
 
     /// Small connection dot + last command result at the bottom-left. Hidden in screenshot mode.
@@ -159,6 +168,9 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drive_shot(ctx);
+        if self.shot.is_none() {
+            tray::on_frame(ctx);
+        }
         // Ctrl+L cycles the UI language.
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::L)) {
             let langs = strings::LANGUAGES;
@@ -190,7 +202,7 @@ impl eframe::App for App {
             None => {}
         }
         if let Some(live) = &self.live {
-            live.active.store(self.started && self.screen == Screen::LightEffect, std::sync::atomic::Ordering::Relaxed);
+            live.active.store(self.started && self.screen == Screen::LightEffect && !tray::hidden(), std::sync::atomic::Ordering::Relaxed);
             self.live_indicator(ctx);
         }
     }

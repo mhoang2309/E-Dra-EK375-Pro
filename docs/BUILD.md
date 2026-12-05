@@ -86,7 +86,10 @@ dist\
    Bấm vào hình bàn phím để vào các trang chỉnh sửa.
 4. **Rút cáp khi đang ở một trang:** app quay về màn hình đầu trong khoảng 1 giây.
 5. Mở `EK375.exe` lần thứ hai: cửa sổ đang chạy được đưa lên trước, không mở thêm cửa sổ.
-6. Mặc định là chế độ thử (dry-run): góc dưới trái có `[dry-run]`, các lệnh ghi không được gửi.
+6. Bấm nút đóng (X): cửa sổ ẩn đi, icon EK375 vẫn ở khay hệ thống (macOS: thanh menu). Bấm icon
+   (hoặc menu "Mở EK375") thì cửa sổ hiện lại. Nếu lúc đóng đang ở trang Đèn theo nhạc hoặc Đèn tuỳ
+   chỉnh, đèn vẫn tiếp tục chạy. Menu "Thoát" mới tắt hẳn app.
+7. Mặc định là chế độ thử (dry-run): góc dưới trái có `[dry-run]`, các lệnh ghi không được gửi.
    Chỉ bật "Gửi lệnh thật" ở trang Cài đặt khi đang theo dõi bàn phím.
 
 Nên đóng app gốc của E-Dra (`DeviceDriver.exe`, kể cả icon dưới khay hệ thống) trước khi thử để hai

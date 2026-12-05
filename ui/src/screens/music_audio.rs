@@ -5,7 +5,8 @@
 //! output device. A worker thread runs the analysis at the original period (15 ms, `Sleep(0xF)`
 //! at `0x464978`) and queues the frame as a live `0x20` request (`DeviceCmd::PerKey`, coalesced
 //! and sent back to back by the device service, dry-run by default). The thread only works
-//! while the screen keeps calling [`update`]; 300 ms without a call closes the capture stream.
+//! while the screen keeps calling [`update`], or while the window is hidden in the tray with
+//! this screen on show; otherwise 300 ms without a call closes the capture stream.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ek375::music::{Engine, Settings, FRAME_MS};
 use ek375::perkey::{Action, Kind, Request, KEY_COUNT};
@@ -117,7 +118,7 @@ fn run(shared: Arc<Mutex<Shared>>, ctx: eframe::egui::Context) {
         std::thread::sleep(Duration::from_millis(FRAME_MS));
         let (settings, visible) = {
             let g = shared.lock().unwrap_or_else(|e| e.into_inner());
-            (g.settings, g.seen.elapsed() < STALE)
+            (g.settings, g.seen.elapsed() < STALE || crate::tray::kept_alive(g.seen, STALE))
         };
         if !visible {
             // Screen left: stop capturing and streaming until it is shown again.

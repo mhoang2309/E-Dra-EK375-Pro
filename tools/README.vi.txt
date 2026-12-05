@@ -18,6 +18,10 @@ chỉ cần chạy EK375.exe.
    ứng dụng quay về màn hình đầu.
 4. Chỉ chạy được một cửa sổ cùng lúc. Mở lần thứ hai sẽ đưa cửa sổ đang chạy
    lên trước (hoặc hiện thông báo nếu không tìm thấy cửa sổ đó).
+5. Nút đóng (X) không thoát ứng dụng mà ẩn nó xuống khay hệ thống (cạnh đồng hồ,
+   có thể nằm trong mũi tên ^). Ứng dụng vẫn chạy nền: đèn theo nhạc và hiệu ứng
+   đèn tuỳ chỉnh đang chạy vẫn tiếp tục. Bấm vào icon EK375 ở khay (hoặc chuột phải >
+   "Mở EK375") để hiện lại cửa sổ. Muốn thoát hẳn: chuột phải icon > "Thoát".
 
 
 2. CHẾ ĐỘ THỬ NGHIỆM (MẶC ĐỊNH)

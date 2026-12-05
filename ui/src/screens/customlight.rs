@@ -184,8 +184,57 @@ fn update_effects(ui: &Ui, st: &mut State, picked: Option<usize>, toggled: bool)
         st.sent = Some(frame);
         device_hook_perkey::submit(&c.request(Action::Live));
     }
+    background::publish(&st.fx, st.sent, c.request(Action::Live).kind);
     if st.fx.animated() {
         ui.ctx().request_repaint_after(FRAME.saturating_sub(now.duration_since(*last)));
+    }
+}
+
+/// Keeps the effect running while the window is hidden in the tray (a hidden window gets no
+/// frames): every frame of this screen publishes the effect state, and a worker advances the
+/// last published state on the frame clock once the window is hidden with this screen on show.
+mod background {
+    use super::{device_hook_perkey, FRAME};
+    use ek375::customfx::Engine;
+    use ek375::perkey::{Action, KeyColors, Kind, Request};
+    use std::sync::{Mutex, Once};
+    use std::time::{Duration, Instant};
+
+    /// Longer than the slowest frame of the screen (one effect period).
+    const STALE: Duration = Duration::from_millis(300);
+
+    struct Snapshot {
+        fx: Engine,
+        sent: Option<KeyColors>,
+        kind: Kind,
+        seen: Instant,
+    }
+
+    static LAST: Mutex<Option<Snapshot>> = Mutex::new(None);
+    static WORKER: Once = Once::new();
+
+    pub(super) fn publish(fx: &Engine, sent: Option<KeyColors>, kind: Kind) {
+        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot { fx: fx.clone(), sent, kind, seen: Instant::now() });
+        WORKER.call_once(|| {
+            std::thread::Builder::new().name("customlight-bg".into()).spawn(run).ok();
+        });
+    }
+
+    fn run() {
+        loop {
+            std::thread::sleep(FRAME);
+            let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(s) = g.as_mut() else { continue };
+            if !crate::tray::kept_alive(s.seen, STALE) || !s.fx.animated() {
+                continue;
+            }
+            s.fx.tick();
+            let frame = s.fx.frame();
+            if s.sent != Some(frame) {
+                s.sent = Some(frame);
+                device_hook_perkey::submit(&Request { kind: s.kind, action: Action::Live, colors: frame });
+            }
+        }
     }
 }
 

@@ -64,7 +64,12 @@ pub fn window_buttons(ui: &mut Ui, s: &Shared, min: &Baked, close: &Baked) {
         // 2 "Đóng cửa sổ", 3 "thu nhỏ cửa sổ".
         crate::widgets::tip::show(ui, s, &resp, &crate::widgets::tip::capitalized(&crate::strings::kb(if is_close { 2 } else { 3 })));
         if resp.clicked() {
-            ctx.send_viewport_cmd(if is_close { egui::ViewportCommand::Close } else { egui::ViewportCommand::Minimized(true) });
+            if is_close {
+                // Like the original: the app keeps running behind its tray icon.
+                crate::tray::hide(&ctx);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
         }
     }
 }
