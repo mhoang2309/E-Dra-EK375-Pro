@@ -43,9 +43,49 @@ fn main() {
             (Ok(i), Ok(c), Ok(d)) if i < ek375::lighting::EFFECTS.len() && d < 4 => set_effect(i, c, d),
             _ => usage(),
         },
+        ["perkey-bench", n] => match n.parse::<usize>() {
+            Ok(n) if n > 0 => perkey_bench(n),
+            _ => usage(),
+        },
         _ => usage(),
     };
     std::process::exit(code);
+}
+
+/// `perkey-bench N`: N real `0x20` frames (a lit column sweeping the keys) as fast as the
+/// keyboard accepts them; prints the time per frame.
+fn perkey_bench(n: usize) -> i32 {
+    use ek375::perkey::{Action, Kind, Request, KEY_COUNT};
+    let transport = match HidTransport::open_target(target()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let mut device = Device::new(transport);
+    let start = std::time::Instant::now();
+    let mut worst = Duration::ZERO;
+    for i in 0..n {
+        let t0 = std::time::Instant::now();
+        let mut colors = [None; KEY_COUNT];
+        colors[i % KEY_COUNT] = Some([0, 255, 0]);
+        if let Err(e) = device.set_per_key(&Request { kind: Kind::PerKey, action: Action::Live, colors }) {
+            eprintln!("frame {i}: error: {e}");
+            return 1;
+        }
+        worst = worst.max(t0.elapsed());
+        if i % 10 == 9 {
+            let lit: Vec<usize> = device
+                .read_key_colors(9)
+                .map(|c| c.iter().enumerate().filter(|(_, k)| k.rgb != [0; 3]).map(|(j, _)| j).collect())
+                .unwrap_or_default();
+            println!("frame {i}: expected key {}, lit {lit:?}", i % KEY_COUNT);
+        }
+    }
+    let per = start.elapsed() / n as u32;
+    println!("{n} frames, {per:?} per frame ({:.1} fps), worst {worst:?}", 1.0 / per.as_secs_f64());
+    0
 }
 
 /// `set-effect <list index> <RRGGBB> <dir 0..3>`: one real `0x13` write (brightness 5, speed 3).

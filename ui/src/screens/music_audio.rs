@@ -4,7 +4,7 @@
 //! Device", `0x576E00`). cpal's WASAPI host does the same when an input stream is built on an
 //! output device. A worker thread runs the analysis at the original period (15 ms, `Sleep(0xF)`
 //! at `0x464978`) and queues the frame as a live `0x20` request (`DeviceCmd::PerKey`, coalesced
-//! and throttled to 150 ms by the device service, dry-run by default). The thread only works
+//! and sent back to back by the device service, dry-run by default). The thread only works
 //! while the screen keeps calling [`update`]; 300 ms without a call closes the capture stream.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ek375::music::{Engine, Settings, FRAME_MS};
@@ -12,7 +12,10 @@ use ek375::perkey::{Action, Kind, Request, KEY_COUNT};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const SEND_PERIOD: Duration = Duration::from_millis(150);
+/// Every analysed frame is queued (`0x435870` runs once per 15 ms tick); the device service
+/// keeps only the newest one while a frame is on the wire (~50 ms), so the keyboard gets
+/// frames back to back (~20 fps) instead of one every 150 ms.
+const SEND_PERIOD: Duration = Duration::from_millis(FRAME_MS);
 const STALE: Duration = Duration::from_millis(300);
 
 struct Shared {

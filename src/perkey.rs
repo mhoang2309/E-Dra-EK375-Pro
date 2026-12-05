@@ -1,4 +1,4 @@
-﻿//! Per-key colour commands of the Custom Lighting screens, described in
+//! Per-key colour commands of the Custom Lighting screens, described in
 //! `docs/SPEC.md` section 9.
 //!
 //! * `0x23` custom-light colour table, builder `0x42D440` (screen 06, sent on Apply):
@@ -55,9 +55,9 @@ pub enum Kind {
 /// Why the UI submitted the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// "á»¨ng dá»¥ng" button.
+    /// "Ứng dụng" button.
     Apply,
-    /// "Äáº·t láº¡i" button (the colours are already cleared).
+    /// "Đặt lại" button (the colours are already cleared).
     Reset,
     /// Colours changed while painting (the original's idle upload of the Custom Light tab).
     Live,
@@ -97,6 +97,8 @@ impl Request {
 /// through `0x4570D0` (SET, `Sleep(2)`, whole table within 100 ms).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sequence {
+    /// `Sleep` around each verified command (`0x456E40`'s 5th argument, ms).
+    pub command_delay_ms: u8,
     /// Sleep after each unverified table chunk (ms).
     pub data_delay_ms: u8,
     /// Indices into `reports` of the table chunks.
@@ -180,7 +182,7 @@ pub fn custom_light_sequence(colors: &KeyColors, variant: Variant) -> Sequence {
     reports.push(cmd(Command::Commit, None));
     reports.push(cmd(Command::Finalize, None));
     let then = custom_effect_select_reports(CustomEffectRow::default_row());
-    Sequence { data_delay_ms: CONFIG_DELAY_MS, data, reports, then }
+    Sequence { command_delay_ms: CONFIG_DELAY_MS, data_delay_ms: CONFIG_DELAY_MS, data, reports, then }
 }
 
 /// `0x427C40`: `04 20`, table (64-byte chunks), `04 02`.
@@ -192,7 +194,7 @@ pub fn per_key_sequence(colors: &KeyColors, variant: Variant) -> Sequence {
     reports.extend(feature_reports(&per_key_table(colors, variant)));
     let data = 1..reports.len();
     reports.push(cmd(Command::Commit, None));
-    Sequence { data_delay_ms: BULK_DELAY_MS, data, reports, then: Vec::new() }
+    Sequence { command_delay_ms: REALTIME_DELAY_MS, data_delay_ms: BULK_DELAY_MS, data, reports, then: Vec::new() }
 }
 
 /// The row `0x42D7C0` reads from `t_light_data` (mode `0x14`, selection = its argument). The
@@ -271,6 +273,7 @@ mod tests {
     fn custom_sequence_order() {
         let s = custom_light_sequence(&sample(), Variant::Full);
         assert_eq!(s.data_delay_ms, CONFIG_DELAY_MS);
+        assert_eq!(s.command_delay_ms, CONFIG_DELAY_MS);
         assert_eq!(s.data, 2..11);
         assert_eq!(s.then[2][1], 0x80, "custom effect selector follows");
         // begin, header, 9 data chunks, commit, finalize
@@ -312,6 +315,7 @@ mod tests {
     fn per_key_sequence_order() {
         let s = per_key_sequence(&sample(), Variant::Full);
         assert_eq!(s.data_delay_ms, BULK_DELAY_MS);
+        assert_eq!(s.command_delay_ms, REALTIME_DELAY_MS, "0x20 builders push Sleep(5)");
         assert_eq!(s.data, 1..9);
         assert!(s.then.is_empty());
         assert_eq!(s.reports.len(), 1 + 8 + 1); // header, 8 chunks, commit; no 0x18/0xF0

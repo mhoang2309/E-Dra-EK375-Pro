@@ -1,4 +1,4 @@
-﻿//! Device service: ONE background thread owns the connection to the cable keyboard and is the only
+//! Device service: ONE background thread owns the connection to the cable keyboard and is the only
 //! code in the UI that talks HID.
 //!
 //! * Connection: finds the cable keyboard by product string (`HidTransport::open`, never the 2.4G
@@ -94,8 +94,9 @@ pub enum DeviceCmd {
     MacroUpload(Arc<ek375::macros::Upload>),
 }
 
-/// Minimum spacing of live `0x20` updates while painting (latest request wins in between).
-const PERKEY_LIVE_PERIOD: Duration = Duration::from_millis(150);
+/// Minimum spacing of live `0x20` updates (latest request wins in between). A frame takes
+/// ~50 ms on the wire, so frames already go out back to back like the original's music loop.
+const PERKEY_LIVE_PERIOD: Duration = Duration::from_millis(0);
 /// The `0xF5` poll stays off this long after a per-key command.
 const PERKEY_POLL_PAUSE: Duration = Duration::from_millis(500);
 

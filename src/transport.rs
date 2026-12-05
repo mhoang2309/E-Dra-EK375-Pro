@@ -33,6 +33,13 @@ pub trait Transport {
         let _ = (before_ms, after_ms);
         self.write_feature(report)
     }
+    /// Verified write with an explicit `Sleep` (`0x456E40`'s 5th argument): the `0x20` builders
+    /// pass 5 ms, the configuration commands `[this+0x850]` (~10 ms). Defaults to
+    /// [`Transport::write_feature`].
+    fn write_feature_delay(&mut self, report: &[u8; 65], delay_ms: u32) -> Result<(), TransportError> {
+        let _ = delay_ms;
+        self.write_feature(report)
+    }
     fn write_output(&mut self, report: &[u8; 4097]) -> Result<(), TransportError>;
     fn read_input(&mut self) -> Result<[u8; 4], TransportError>;
 

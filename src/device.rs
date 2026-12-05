@@ -135,8 +135,14 @@ impl<T: Transport> Device<T> {
         for (i, report) in seq.reports.iter().enumerate() {
             if seq.data.contains(&i) {
                 self.transport.write_feature_unverified(report, 0, seq.data_delay_ms as u32)?;
-            } else {
-                self.transport.write_feature(report)?;
+            } else if let Err(e) = self.transport.write_feature_delay(report, seq.command_delay_ms as u32) {
+                // The original ignores `0x456E40`'s result for `0x20` frames. Back-to-back
+                // frames often read a stale status (0x00 / 0xFF) while the frame is shown, so a
+                // status mismatch is not an error there (HID I/O failures still are).
+                if seq.then.is_empty() && matches!(e, crate::transport::TransportError::Io(ref m) if m.contains("not acknowledged")) {
+                    continue;
+                }
+                return Err(e.into());
             }
         }
         if !seq.then.is_empty() {
@@ -298,6 +304,14 @@ impl<T: Transport> Transport for DryRunTransport<T> {
             return Ok(());
         }
         self.inner.write_feature(report)
+    }
+
+    fn write_feature_delay(&mut self, report: &[u8; 65], delay_ms: u32) -> Result<(), TransportError> {
+        if self.dry_run {
+            (self.log)("feature", report);
+            return Ok(());
+        }
+        self.inner.write_feature_delay(report, delay_ms)
     }
 
     fn write_feature_unverified(&mut self, report: &[u8; 65], before_ms: u32, after_ms: u32) -> Result<(), TransportError> {
