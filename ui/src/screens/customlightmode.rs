@@ -219,10 +219,17 @@ fn marquee(ui: &mut Ui, st: &mut Common, view: &KeyboardView) -> Option<(Vec<usi
 fn profile_list(ui: &mut Ui, s: &Shared, id: Id, st: &mut Common) {
     let p = ui.painter().clone();
     let mut pick = None;
+    // Nothing selected yet (first visit, or the selected profile was deleted): take the first one,
+    // so the list always shows which profile is being edited. Screenshot mode keeps the reference.
+    if st.cur.is_none() && !st.profiles.is_empty() && !s.frozen {
+        pick = Some(0);
+    }
     for (i, name) in st.profiles.iter().enumerate().take(8) {
         let r = Rect::from_min_size(pos2(71.0, 105.0 + 30.0 * i as f32), vec2(219.0, 28.0));
         let resp = ui.interact(r, id.with(("prof", i)), Sense::click());
-        let fill = if st.cur == Some(i) { Some(Color32::from_gray(0x33)) } else if s.hovered(&resp) { Some(Color32::from_gray(0x2A)) } else { None };
+        // Selected row: the orange bar of the app's other lists; hover: a lighter grey.
+        let sel = st.cur == Some(i) || pick == Some(i);
+        let fill = if sel { Some(crate::theme::ACCENT) } else if s.hovered(&resp) { Some(Color32::from_gray(0x55)) } else { None };
         let bd = match fill {
             Some(f) => {
                 p.rect_filled(r, 0.0, f);
@@ -230,7 +237,8 @@ fn profile_list(ui: &mut Ui, s: &Shared, id: Id, st: &mut Common) {
             }
             None => Backdrop::Bkg,
         };
-        gditext::text(&p, pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, name, theme::regular(16.0), Color32::WHITE, bd);
+        let font = if sel { theme::semibold(16.0) } else { theme::regular(16.0) };
+        gditext::text_fit(&p, pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, name, font, r.width() - 14.0, Color32::WHITE, bd);
         if resp.clicked() {
             pick = Some(i);
         }
@@ -287,8 +295,8 @@ fn rename_window(ctx: &egui::Context, st: &mut Common) {
         let r = ui.text_edit_singleline(&mut text);
         r.request_focus();
         ui.horizontal(|ui| {
-            ok = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
-            cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            ok = ui.button(crate::strings::kb(524)).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+            cancel = ui.button(crate::strings::kb(625)).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
         });
     });
     if ok {
@@ -445,11 +453,38 @@ mod tests {
     }
 
     #[test]
+    fn selected_profile_row_is_highlighted() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut shared = Shared::new(&ctx, false);
+        frame(&ctx, &mut shared, vec![]);
+        let mut st = state(&ctx);
+        st.profiles = vec!["A".into(), "B".into(), "C".into()];
+        st.cur = Some(1);
+        ctx.data_mut(|d| d.insert_temp(Id::new("screen_customlightmode"), st));
+        let out = frame(&ctx, &mut shared, vec![]);
+        let orange: Vec<Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == crate::theme::ACCENT && r.rect.min.x == 71.0 => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(orange, vec![Rect::from_min_size(pos2(71.0, 135.0), vec2(219.0, 28.0))], "only row 2 is orange");
+    }
+
+    #[test]
     fn drag_box_selects_keys_and_same_colour_swatch_paints_them() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut shared = Shared::new(&ctx, false);
         frame(&ctx, &mut shared, vec![]);
+        // The first frame selects (and loads) the first saved profile of this machine, if any:
+        // start from a blank board whatever is stored.
+        let mut st = state(&ctx);
+        st.colors = [None; KEY_COUNT];
+        ctx.data_mut(|d| d.insert_temp(Id::new("screen_customlightmode"), st));
         // Box over Esc and F1..F4 (image row y 25..55, keyboard at 345,120).
         let (a, b) = (pos2(410.0, 140.0), pos2(600.0, 165.0));
         frame(&ctx, &mut shared, vec![Event::PointerMoved(a)]);

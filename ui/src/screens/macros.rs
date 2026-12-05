@@ -532,8 +532,8 @@ fn rename_window(ctx: &egui::Context, st: &mut State, delay_text: &mut String) {
         let r = ui.text_edit_singleline(&mut text);
         r.request_focus();
         ui.horizontal(|ui| {
-            ok = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
-            cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            ok = ui.button(kb(524)).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+            cancel = ui.button(kb(625)).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
         });
     });
     if ok {
