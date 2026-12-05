@@ -1,4 +1,4 @@
-﻿//! Light Effect screen (reference: docs/ref-screens/04_light.png): effect list on the left,
+//! Light Effect screen (reference: docs/ref-screens/04_light.png): effect list on the left,
 //! per-key colour preview on the keyboard, colour/brightness/speed/direction panel below.
 //!
 //! Like the original, every effect owns its own row of settings (`t_light_data`), and the
@@ -256,6 +256,7 @@ mod tests {
     #[test]
     fn rolling_arrows_change_direction_byte() {
         let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
         let mut shared = Shared::new(&ctx, false);
         frame(&ctx, &mut shared, vec![]);
         let st = state(&ctx);

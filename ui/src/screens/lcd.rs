@@ -780,6 +780,7 @@ mod tests {
     #[test]
     fn scrollbar_drag_moves_the_filmstrip() {
         let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
         let mut shared = Shared::new(&ctx, false);
         frame(&ctx, &mut shared, vec![]);
         let at = pos2(920.0, 662.0);
