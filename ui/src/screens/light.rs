@@ -224,3 +224,48 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 
     ui.ctx().data_mut(|d| d.insert_temp(id, st));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{self, Event, PointerButton, Pos2, RawInput};
+
+    fn frame(ctx: &egui::Context, shared: &mut Shared, events: Vec<Event>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| show(ui, shared));
+        });
+    }
+
+    fn click(ctx: &egui::Context, shared: &mut Shared, at: Pos2) {
+        frame(ctx, shared, vec![Event::PointerMoved(at)]);
+        frame(ctx, shared, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+        frame(ctx, shared, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        frame(ctx, shared, vec![]);
+    }
+
+    fn state(ctx: &egui::Context) -> State {
+        ctx.data_mut(|d| d.get_temp::<State>(Id::new("screen_light"))).unwrap()
+    }
+
+    /// Rolling is the initial selection; its arrows must flip record byte 11 (0 right, 1 left).
+    #[test]
+    fn rolling_arrows_change_direction_byte() {
+        let ctx = egui::Context::default();
+        let mut shared = Shared::new(&ctx, false);
+        frame(&ctx, &mut shared, vec![]);
+        let st = state(&ctx);
+        assert_eq!(EFFECTS[st.effect], lighting::Effect::Rolling);
+        assert_eq!(st.lighting_request().data().unwrap()[11], 0);
+        click(&ctx, &mut shared, pos2(945.0, 635.0)); // left arrow
+        let st = state(&ctx);
+        assert_eq!(st.last_sent.map(|c| c.data().unwrap()[11]), Some(1), "left arrow -> byte 11 = 1");
+        click(&ctx, &mut shared, pos2(1075.0, 635.0)); // right arrow
+        let st = state(&ctx);
+        assert_eq!(st.last_sent.map(|c| c.data().unwrap()[11]), Some(0), "right arrow -> byte 11 = 0");
+    }
+}
