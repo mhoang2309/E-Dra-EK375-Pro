@@ -102,17 +102,62 @@ pub(crate) fn canvas(ui: &mut Ui, s: &Shared, st: &mut Common, view: &KeyboardVi
     } else {
         key_colors::paint(ui, s, key_colors::Legend::Grey(0));
     }
-    for k in (0..KEY_COUNT).filter(|&k| st.sel[k]) {
-        let r = view.rect_to_screen(key_colors::key_rect(k)).expand(1.0);
-        ui.painter().rect_stroke(r, 3.0, Stroke::new(2.0_f32, Color32::WHITE));
+    // Selected keys (plus the keys under a box being dragged): the original's blue dotted ring.
+    let preview = marquee(ui, st, view);
+    let p = ui.painter();
+    for k in 0..KEY_COUNT {
+        let on = match &preview {
+            Some((hits, off)) if hits.contains(&k) => !off,
+            _ => st.sel[k],
+        };
+        if on {
+            dotted_ring(p, view.rect_to_screen(key_colors::key_rect(k)));
+        }
     }
-    // Last, so the box is drawn over the recoloured keyboard render.
-    marquee(ui, st, view);
+}
+
+/// Selection mark of a key, measured on the original: dots of #007ACB about 2 px wide every 4 px,
+/// 1.5 px inside the key's legend rect.
+pub(crate) fn dotted_ring(p: &egui::Painter, r: Rect) {
+    const BLUE: Color32 = Color32::from_rgb(0x00, 0x7A, 0xCB);
+    let r = r.shrink(1.5);
+    let dot = |x: f32, y: f32| p.circle_filled(pos2(x, y), 1.1, BLUE);
+    let mut x = r.min.x + 0.5;
+    while x <= r.max.x {
+        dot(x, r.min.y);
+        dot(x, r.max.y);
+        x += 4.0;
+    }
+    let mut y = r.min.y + 4.0;
+    while y < r.max.y - 1.0 {
+        dot(r.min.x, y);
+        dot(r.max.x, y);
+        y += 4.0;
+    }
+}
+
+/// 1 px dotted line (every other pixel), the original's drag box style.
+fn dotted_rect(p: &egui::Painter, r: Rect, c: Color32) {
+    let px = |x: f32, y: f32| p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(1.0, 1.0)), 0.0, c);
+    let (x0, y0, x1, y1) = (r.min.x.floor(), r.min.y.floor(), r.max.x.floor(), r.max.y.floor());
+    let mut x = x0;
+    while x <= x1 {
+        px(x, y0);
+        px(x, y1);
+        x += 2.0;
+    }
+    let mut y = y0 + 1.0;
+    while y <= y1 {
+        px(x0, y);
+        px(x1, y);
+        y += 2.0;
+    }
 }
 
 /// Drag a box over the keyboard to select every key it touches (added to the selection; with
-/// Ctrl held the touched keys are deselected instead).
-fn marquee(ui: &mut Ui, st: &mut Common, view: &KeyboardView) {
+/// Ctrl held the touched keys are deselected instead). While dragging, returns the touched keys
+/// and whether they are being deselected, so the caller previews the selection.
+fn marquee(ui: &mut Ui, st: &mut Common, view: &KeyboardView) -> Option<(Vec<usize>, bool)> {
     let resp = &view.response;
     let mid = Id::new("kbd_marquee");
     if resp.drag_started() {
@@ -121,35 +166,27 @@ fn marquee(ui: &mut Ui, st: &mut Common, view: &KeyboardView) {
             ui.data_mut(|d| d.insert_temp(mid, (p, p)));
         }
     }
-    let Some((a, mut b)) = ui.data(|d| d.get_temp::<(egui::Pos2, egui::Pos2)>(mid)) else { return };
+    let (a, mut b) = ui.data(|d| d.get_temp::<(egui::Pos2, egui::Pos2)>(mid))?;
     if let Some(p) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos())) {
         b = p;
     }
     let area = Rect::from_two_pos(a, b);
     let hits: Vec<usize> = (0..KEY_COUNT).filter(|&k| view.rect_to_screen(key_colors::key_rect(k)).intersects(area)).collect();
+    let off = ui.input(|i| i.modifiers.command);
     if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
-        let off = ui.input(|i| i.modifiers.command);
         for k in hits {
             st.sel[k] = !off;
         }
         st.sync_checks();
         ui.data_mut(|d| d.remove::<(egui::Pos2, egui::Pos2)>(mid));
-        return;
+        return None;
     }
     ui.data_mut(|d| d.insert_temp(mid, (a, b)));
-    // Foreground layer: nothing painted later this frame can cover the box.
+    // The original's drag box: 1 px dotted #4CFE29, no fill, on top of everything.
     let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, mid));
-    let off = ui.input(|i| i.modifiers.command);
-    let mark = if off { Color32::from_rgb(0xD0, 0x30, 0x30) } else { Color32::WHITE };
-    for &k in &hits {
-        p.rect_stroke(view.rect_to_screen(key_colors::key_rect(k)).expand(1.0), 3.0, Stroke::new(2.0_f32, mark));
-    }
-    p.rect_filled(area, 0.0, Color32::from_rgba_unmultiplied(227, 90, 0, 60));
-    p.rect_stroke(area, 0.0, Stroke::new(2.0_f32, Color32::from_rgb(0xFF, 0x7A, 0x1A)));
-    // Start point marker.
-    p.circle_filled(a, 3.5, Color32::from_rgb(0xFF, 0x7A, 0x1A));
+    dotted_rect(&p, area, Color32::from_rgb(0x4C, 0xFE, 0x29));
+    Some((hits, off))
 }
-
 fn profile_list(ui: &mut Ui, s: &Shared, id: Id, st: &mut Common) {
     let p = ui.painter().clone();
     let mut pick = None;
@@ -249,7 +286,7 @@ pub(crate) fn editor(ui: &mut Ui, s: &mut Shared, id: Id, st: &mut Common, butto
     let before = st.colors;
     // The chrome paints its grey panel over y 60..719; the toolbar strip sits on the bare background.
     skin::restore_bkg(&p, &s.assets, Rect::from_min_max(pos2(71.0, 60.0), pos2(290.0, 95.0)));
-    if let Some(i) = skin::profile_toolbar(ui, s, pos2(91.0, 65.0), Backdrop::Bkg) {
+    if let Some(i) = skin::profile_toolbar(ui, s, pos2(91.0, 65.0), Backdrop::Bkg, [300, 301, 102, 303, 304]) {
         toolbar_action(st, i);
     }
     profile_list(ui, s, id, st);
@@ -364,7 +401,9 @@ mod tests {
             // The box is drawn on its own foreground layer, starting at the press point.
             if i == 6 {
                 // ...and above every image (the keyboard render) of the frame.
-                let boxed = out.shapes.iter().rposition(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.rect.min == a && r.rect.max == b));
+                // A 1 px dot of the dotted box sits on each corner (press point and pointer).
+                let dot_at = |q: Pos2| out.shapes.iter().rposition(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.rect.min == q && r.rect.width() == 1.0));
+                let boxed = dot_at(a).zip(dot_at(b)).map(|(x, y)| x.min(y));
                 let last_image = out.shapes.iter().rposition(|c| matches!(&c.shape, egui::Shape::Mesh(_)));
                 drawn = matches!((boxed, last_image), (Some(bx), Some(im)) if bx > im);
             }
