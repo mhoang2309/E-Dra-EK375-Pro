@@ -306,6 +306,25 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     p.rect_filled(rect(82.0_f32, 432.0_f32, 196.0_f32, 26.0_f32), 3.0_f32, BTN);
     gditext::text(&p, pos2(179.5_f32, 444.0_f32), Align2::CENTER_CENTER, kb(411), theme::semibold(16.0_f32), Color32::WHITE, Backdrop::flat(BTN));
 
+    // Safety switch (empty space under the reset buttons). Off = dry-run: nothing reaches the
+    // keyboard. Hidden in screenshot mode, so the reference renders are unchanged.
+    if !s.frozen {
+        let dry = crate::live::status().map_or(true, |st| st.dry_run);
+        let real = checkbox(ui, rect(80.0_f32, 480.0_f32, 18.0_f32, 18.0_f32), "real_send", !dry);
+        let p = ui.painter().clone();
+        fit_text(&p, pos2(106.0_f32, 487.0_f32), Align2::LEFT_CENTER, "Gửi lệnh thật tới bàn phím", 190.0_f32, 13.0_f32, Color32::WHITE, gditext::panel());
+        gditext::text(&p, pos2(106.0_f32, 504.0_f32), Align2::LEFT_CENTER, "(thử nghiệm)", theme::semibold(13.0_f32), Color32::WHITE, gditext::panel());
+        // Apply and save only when the box changes (the first frame just records the state).
+        let applied = ui.data(|d| d.get_temp::<bool>(ui.id().with("real_applied")));
+        if applied != Some(real) {
+            ui.data_mut(|d| d.insert_temp(ui.id().with("real_applied"), real));
+            if applied.is_some() {
+                crate::live::set_dry_run(!real);
+                crate::prefs::set_send_real_commands(real);
+            }
+        }
+    }
+
     // Bottom panel with the four toggle rows (first one on by default).
     s.tint(&p, rect(300.0_f32, 430.0_f32, 890.0_f32, 289.0_f32), PANEL_ALPHA);
     let rows = [

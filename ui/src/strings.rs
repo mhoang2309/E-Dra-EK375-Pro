@@ -82,8 +82,9 @@ pub fn app_title() -> String {
     }
 }
 
-/// Footer strings of the start screen. The version is the project's (`Cargo.toml`).
-pub const VERSION: &str = concat!("ver: ", env!("CARGO_PKG_VERSION"));
+/// Footer strings of the start screen. The version is the project's, set once in the root
+/// `Cargo.toml` (see `build.rs`).
+pub const VERSION: &str = concat!("ver: ", env!("EK375_VERSION"));
 pub const COPYRIGHT: &str = "COPYRIGHT © 2026 HOANGNGUYEN · MIT LICENSE";
 
 // ---------------------------------------------------------------- JSON ----

@@ -75,6 +75,24 @@ File chạy:
 - `target\release\ek375-cli.exe`
 - `ui\target\release\ek375-ui.exe`
 
+### Bản desktop để phát hành (`tools\build-app.ps1`)
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\build-app.ps1              # test + build release + đóng gói
+powershell -ExecutionPolicy Bypass -File tools\build-app.ps1 -SkipTests   # bỏ qua test
+powershell -ExecutionPolicy Bypass -File tools\build-app.ps1 -Install     # cài vào %LOCALAPPDATA%\Programs\EK375 + lối tắt
+powershell -ExecutionPolicy Bypass -File tools\build-app.ps1 -Uninstall   # gỡ bản đã cài và lối tắt
+```
+Script kiểm tra `cargo` và thư mục `E-Dra EK375Pro Driver/`, chạy test của thư viện và `ui/`,
+build `ui` ở chế độ release, rồi tạo:
+- `dist\EK375\EK375.exe`: file chạy, đã đổi tên và nhúng icon cùng thông tin phiên bản (lấy từ `Cargo.toml` ở gốc dự án).
+- `dist\EK375\README.txt`: hướng dẫn chạy và cách bật gửi lệnh thật (tiếng Việt, nguồn `tools\README.vi.txt`).
+- `dist\EK375-<phiên bản>-win64.zip`: gói để chia sẻ.
+
+Build release dùng `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`
+(xem `ui/Cargo.toml`). `panic` vẫn là `unwind` để lỗi trong luồng thiết bị không làm sập giao diện.
+Icon lấy từ `ui/assets/app.ico`, được nhúng bằng `ui/build.rs` (crate `winresource`, cần Windows SDK `rc.exe`
+đi kèm Visual Studio Build Tools).
+
 ---
 
 ## 4. Chạy
@@ -97,6 +115,18 @@ Bàn phím được nhận theo VID `0x05AC` / PID `0x024F` và có 3 kênh chí
 
 > **Lỗi đã biết:** `read-colors` hiện trả về 3 bản ghi đầu là bàn phím lặp lại lệnh vừa gửi
 > (`04 F5 …`), không phải màu. Cách giải mã dữ liệu này vẫn đang được sửa.
+
+### Bản desktop
+Chạy `dist\EK375\EK375.exe` (sau `tools\build-app.ps1`) hoặc đã cài bằng `-Install` thì mở từ Start Menu.
+Bản này là ứng dụng GUI, không mở cửa sổ console. Chỉ được mở một cửa sổ cùng lúc: lần mở thứ hai
+đưa cửa sổ đang chạy lên trước.
+
+**Gửi lệnh thật tới bàn phím:** mặc định mọi lệnh ghi chỉ được ghi nhật ký (dry-run). Có hai cách bật:
+- Màn hình **09 Cài đặt**, đánh dấu ô "Gửi lệnh thật tới bàn phím (thử nghiệm)" ở cột trái.
+  Lựa chọn được lưu trong `%APPDATA%\ek375\settings.json`. Ô này bị ẩn khi chụp `--screenshot`.
+- Biến môi trường `EK375_DRY_RUN=0` (ghi đè khi khởi động; `EK375_DRY_RUN=1` luôn thử nghiệm).
+
+Lệnh `0x17` (cài đặt hệ thống) vẫn luôn chạy thử, không bị ô này bật.
 
 ### Giao diện
 ```powershell

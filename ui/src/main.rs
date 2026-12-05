@@ -23,6 +23,7 @@ mod assets;
 mod chrome;
 mod gditext;
 mod live;
+mod prefs;
 mod screens;
 mod strings;
 mod theme;
@@ -209,6 +210,66 @@ fn attach_parent_console() {
     }
 }
 
+/// Window and taskbar icon: the largest frame of `assets/app.ico` (the icon the exe carries).
+fn app_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory_with_format(include_bytes!("../assets/app.ico"), image::ImageFormat::Ico).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData { rgba: img.into_raw(), width, height })
+}
+
+/// One copy at a time: a named mutex, so two copies cannot both drive the keyboard.
+#[cfg(windows)]
+mod single_instance {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Handle = *mut c_void;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+    const MB_OK_ICONINFORMATION: u32 = 0x40;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> Handle;
+        fn GetLastError() -> u32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(class: *const u16, title: *const u16) -> Handle;
+        fn ShowWindow(hwnd: Handle, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: Handle) -> i32;
+        fn MessageBoxW(hwnd: Handle, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    /// `true` when this is the first copy. Otherwise the running window is brought to the
+    /// front (or, if it cannot be found, a message is shown) and the caller should exit.
+    /// The mutex handle is intentionally not closed: the OS releases it when the process ends.
+    pub fn claim(title: &str) -> bool {
+        let name = wide("Local\\EK375KeyboardManager.SingleInstance");
+        unsafe {
+            CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return true;
+            }
+            let title_w = wide(title);
+            let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            } else {
+                let text = wide("EK375 Keyboard Manager dang chay.\n\nEK375 Keyboard Manager is already running.");
+                let caption = wide("EK375");
+                MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK_ICONINFORMATION);
+            }
+            false
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     #[cfg(windows)]
     attach_parent_console();
@@ -244,10 +305,17 @@ fn main() -> eframe::Result<()> {
         }
         i += 1;
     }
+    #[cfg(windows)]
+    if shot.is_none() && !single_instance::claim(&strings::app_title()) {
+        return Ok(());
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([WIN_W, WIN_H])
         .with_decorations(false)
         .with_title(strings::app_title());
+    if let Some(icon) = app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     if shot.is_none() {
         viewport = viewport.with_resizable(false);
     } else {
