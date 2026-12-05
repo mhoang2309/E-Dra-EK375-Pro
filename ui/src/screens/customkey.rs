@@ -311,6 +311,10 @@ fn key_box(ui: &mut Ui, s: &Shared, id: Id, fill: Rect, clicked: &mut Option<usi
     color
 }
 
+/// Width of the hint / selected-key lines at x 349: they end before the layer buttons (x 622).
+const HINT_W: f32 = 610.0 - 349.0;
+const _: () = assert!(349.0 + HINT_W < 622.0);
+
 pub fn show(ui: &mut Ui, s: &mut Shared) {
     let id = Id::new("screen_customkey");
     let mut st: State = ui.ctx().data_mut(|d| d.get_temp::<State>(id)).unwrap_or_else(State::new);
@@ -447,9 +451,17 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         if st.mods != 0 {
             line = format!("{}: {} + … (chọn phím ở bảng dưới)", kb(131), mod_names(st.mods).join(" + "));
         }
-        gditext::text_fit(&p, pos2(349.0, 114.0), Align2::LEFT_CENTER, &line, theme::semibold(14.0), 600.0 - 349.0 + 10.0, Color32::WHITE, Backdrop::Bkg);
+        gditext::text_fit(&p, pos2(349.0, 114.0), Align2::LEFT_CENTER, &line, theme::semibold(14.0), HINT_W, Color32::WHITE, Backdrop::Bkg);
     } else if !s.frozen && !st.dirty {
-        gditext::text_fit(&p, pos2(349.0, 92.0), Align2::LEFT_CENTER, "Chọn một phím để gán; nhấp chuột phải để có thêm chức năng", theme::semibold(14.0), 600.0, Color32::from_gray(0xC8), Backdrop::Bkg);
+        // Two lines in the free strip left of the layer buttons (x 349..610), never under them.
+        let lines = if crate::strings::language() == crate::strings::VIETNAMESE {
+            ["Chọn một phím để gán chức năng", "Nhấp chuột phải để có thêm chức năng"]
+        } else {
+            ["Pick a key to assign a function", "Right-click for more functions"]
+        };
+        for (i, l) in lines.iter().enumerate() {
+            gditext::text_fit(&p, pos2(349.0, 88.0 + 20.0 * i as f32), Align2::LEFT_CENTER, l, theme::semibold(14.0), HINT_W, Color32::from_gray(0xC8), Backdrop::Bkg);
+        }
     }
     if st.sel.is_some() || st.dirty {
         for (i, label) in [kb(360), kb(60)].iter().enumerate() {
