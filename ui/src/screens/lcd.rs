@@ -90,15 +90,17 @@ impl Doc {
 
 /// Decode a GIF/PNG file into fitted 160 x 96 frames (like `LoadGIFImageFile`: every frame is
 /// scaled/centred into the TFT rect, delays clamped to the editor's 30..=500 ms).
-fn import_bytes(bytes: &[u8], is_gif: bool) -> Result<(Vec<Vec<u8>>, Vec<u32>), String> {
+fn import_bytes(bytes: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u32>), String> {
     use ek375::lcd::{fit_frame, DELAY_MAX_MS, DELAY_MIN_MS, MAX_FRAMES};
-    if is_gif {
+    // GIF (animated) by its signature; anything else the image crate can read (PNG, JPEG, BMP,
+    // WebP, ICO) becomes one frame.
+    if bytes.starts_with(b"GIF8") {
         let g = lcd_gif::decode(bytes, MAX_FRAMES).filter(|g| !g.frames.is_empty()).ok_or("GIF không hợp lệ")?;
         let rgba = g.frames.iter().map(|f| fit_frame(&f.rgba, g.w, g.h)).collect();
         let delays = g.frames.iter().map(|f| f.delay_ms.clamp(DELAY_MIN_MS, DELAY_MAX_MS)).collect();
         Ok((rgba, delays))
     } else {
-        let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgba8();
+        let img = image::load_from_memory(bytes).map_err(|_| "định dạng ảnh không hỗ trợ".to_string())?.to_rgba8();
         Ok((vec![fit_frame(img.as_raw(), img.width() as usize, img.height() as usize)], vec![100]))
     }
 }
@@ -124,6 +126,33 @@ fn saved_path() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(base).join("ek375").join("lcd_saved.gif"))
 }
 
+/// Folder of the animation list (one `NN.gif` per card, in list order).
+fn library_dir() -> Option<std::path::PathBuf> {
+    // Tests never touch the user's saved list.
+    if cfg!(test) {
+        return None;
+    }
+    saved_path().map(|p| p.with_file_name("lcd"))
+}
+
+/// Rewrite the list folder from `docs`.
+fn save_library(docs: &[Arc<Mutex<Doc>>]) -> Result<std::path::PathBuf, String> {
+    let dir = library_dir().ok_or("no APPDATA")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    for e in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+        if e.path().extension().map_or(false, |x| x.eq_ignore_ascii_case("gif")) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    for (i, d) in docs.iter().enumerate() {
+        let mut d = d.lock().unwrap();
+        let bytes = encode_gif(&d)?;
+        std::fs::write(dir.join(format!("{i:02}.gif")), bytes).map_err(|e| e.to_string())?;
+        d.dirty = false;
+    }
+    Ok(dir)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Act {
     New,
@@ -131,14 +160,18 @@ enum Act {
     Save,
     Export,
     Upload,
+    DeleteCard,
 }
 
 #[derive(Clone)]
 struct Tex {
+    /// The animation list (left panel); `doc` is the selected one.
+    lib: Arc<Mutex<Vec<Arc<Mutex<Doc>>>>>,
     doc: Arc<Mutex<Doc>>,
     frames: Vec<TextureHandle>,
     delays: Vec<u32>,
     card_hover: TextureHandle,
+    card_normal: TextureHandle,
     item_normal: TextureHandle,
     item_hover: TextureHandle,
     button: TextureHandle,
@@ -177,6 +210,9 @@ struct State {
     last_pt: Option<egui::Pos2>,
     /// Font size box text.
     font_buf: String,
+    /// Selected card of the animation list and the list's scroll offset (px).
+    cur: usize,
+    list_top: f32,
 }
 
 /// Frame edits run after all widgets (like the file actions).
@@ -251,8 +287,21 @@ fn load(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
 
 fn load_tex(ctx: &egui::Context, frozen: bool) -> Tex {
     // Live mode restores the animation saved with "Lưu GIF"; screenshots always use the bundled one.
-    let saved = if frozen { None } else { saved_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| import_bytes(&b, true).ok()) };
-    let (rgba, delays) = saved.unwrap_or_else(|| {
+    // The list folder first (one card per file), else the older single saved file.
+    let mut saved: Vec<(Vec<Vec<u8>>, Vec<u32>)> = Vec::new();
+    if !frozen {
+        if let Some(dir) = library_dir() {
+            let mut files: Vec<_> = std::fs::read_dir(dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+            files.retain(|p: &std::path::PathBuf| p.extension().map_or(false, |x| x.eq_ignore_ascii_case("gif")));
+            files.sort();
+            saved = files.iter().filter_map(|p| std::fs::read(p).ok()).filter_map(|b| import_bytes(&b).ok()).collect();
+        }
+        if saved.is_empty() {
+            saved.extend(saved_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| import_bytes(&b).ok()));
+        }
+    }
+    let mut rest: Vec<Arc<Mutex<Doc>>> = saved.drain(1.min(saved.len())..).map(|(r, d)| Arc::new(Mutex::new(Doc::from_frames(ctx, r, d)))).collect();
+    let (rgba, delays) = saved.pop().unwrap_or_else(|| {
         let gif = lcd_gif::decode(GIF, usize::MAX);
         if let Some(g) = gif.filter(|g| !g.frames.is_empty() && g.w == 160 && g.h == 96) {
             (g.frames.iter().map(|f| f.rgba.clone()).collect(), g.frames.iter().map(|f| f.delay_ms).collect())
@@ -265,6 +314,8 @@ fn load_tex(ctx: &egui::Context, frozen: bool) -> Tex {
     let doc = Doc::from_frames(ctx, rgba, delays);
     let (frames, delays) = (doc.tex.clone(), doc.delays.clone());
     let doc = Arc::new(Mutex::new(doc));
+    rest.insert(0, doc.clone());
+    let lib = Arc::new(Mutex::new(rest));
     let icons: [(&str, &[u8]); 6] = [
         ("lcd_add", skin!("imgbtn_lcd_add.png")),
         ("lcd_copy", skin!("imgbtn_lcd_copy.png")),
@@ -274,10 +325,12 @@ fn load_tex(ctx: &egui::Context, frozen: bool) -> Tex {
         ("lcd_del", skin!("imgbtn_lcd_del.png")),
     ];
     Tex {
+        lib,
         doc,
         frames,
         delays,
         card_hover: load(ctx, "lcdlist_hover", skin!("lcdlist_item_hover.png")),
+        card_normal: load(ctx, "lcdlist_normal", skin!("lcdlist_item_normal.png")),
         item_normal: load(ctx, "imageview_normal", skin!("imageview_item_normal.png")),
         item_hover: load(ctx, "imageview_hover", skin!("imageview_item_hover.png")),
         button: load(ctx, "lcdbutton1", skin!("btn_lcdbutton1.png")),
@@ -345,13 +398,6 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         ctx.data_mut(|d| d.insert_temp(id.with("tex"), t.clone()));
         t
     });
-    {
-        // The document may have been edited (import / new / delay): use its current frames.
-        let d = tex.doc.lock().unwrap();
-        tex.frames = d.tex.clone();
-        tex.delays = d.delays.clone();
-    }
-    let doc = tex.doc.clone();
     let mut st: State = ctx.data_mut(|d| d.get_temp::<State>(id)).unwrap_or(State {
         grid: false,
         selected: 0,
@@ -372,9 +418,25 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         tool: 0,
         last_pt: None,
         font_buf: "16".into(),
+        cur: 0,
+        list_top: 0.0,
     });
     let mut edit: Option<Edit> = None;
-    let p = ui.painter().clone();
+    // The selected card of the list is the document being edited.
+    let lib = tex.lib.clone();
+    let cards: Vec<Arc<Mutex<Doc>>> = lib.lock().unwrap().clone();
+    st.cur = st.cur.min(cards.len() - 1);
+    tex.doc = cards[st.cur].clone();
+    {
+        // The document may have been edited (import / new / delay): use its current frames.
+        let d = tex.doc.lock().unwrap();
+        tex.frames = d.tex.clone();
+        tex.delays = d.delays.clone();
+    }
+    let doc = tex.doc.clone();
+    st.selected = st.selected.min(tex.frames.len() - 1);
+    // Files dropped on the window are imported like "Nhập".
+    let dropped: Vec<std::path::PathBuf> = if s.frozen { Vec::new() } else { ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect()) };    let p = ui.painter().clone();
     let white = Color32::WHITE;
     let nframes = tex.frames.len();
     // Playback clocks. Screenshot mode stays on the static first frame.
@@ -412,10 +474,51 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     img(&p, &tex.help, Rect::from_min_size(pos2(259.0, 65.0), vec2(21.0, 21.0)), None, white);
     help_tip(ui, s, id.with("help_left"), pos2(259.0, 65.0));
 
-    let card = Rect::from_min_size(pos2(85.0, 111.0), vec2(175.0, 131.0));
-    img(&p, &tex.card_hover, card, None, white);
-    img(&p, frame0, Rect::from_min_size(pos2(92.0, 119.0), vec2(160.0, 96.0)), None, white);
-    text(&p, pos2(168.0, 230.0), Align2::CENTER_CENTER, &format!("Số khung: {frame_total}"), theme::regular(15.0), Color32::BLACK, Backdrop::Flat([244, 98, 0]));
+    // Animation list: one card per animation (selected = orange), scrolls with the wheel.
+    const LIST: Rect = Rect { min: pos2(71.0, 90.0), max: pos2(288.0, 674.0) };
+    const CARD_STEP: f32 = 141.0;
+    if !s.frozen && ui.rect_contains_pointer(LIST) {
+        let dy = ctx.input(|i| i.raw_scroll_delta.y);
+        let max_top = (cards.len() as f32 * CARD_STEP + 21.0 - LIST.height()).max(0.0);
+        st.list_top = (st.list_top - dy).clamp(0.0, max_top);
+    }
+    let lp = p.with_clip_rect(LIST);
+    let mut pick_card = None;
+    for (k, c) in cards.iter().enumerate() {
+        let y = 111.0 + k as f32 * CARD_STEP - st.list_top;
+        if y > LIST.max.y || y + 131.0 < LIST.min.y {
+            continue;
+        }
+        let card = Rect::from_min_size(pos2(85.0, y), vec2(175.0, 131.0));
+        let sel = k == st.cur;
+        let (thumb, count) = if sel {
+            (frame0.clone(), frame_total)
+        } else {
+            let d = c.lock().unwrap();
+            (d.tex[0].clone(), d.rgba.len())
+        };
+        if sel {
+            img(&lp, &tex.card_hover, card, None, white);
+        } else {
+            img(&lp, &tex.card_normal, Rect::from_min_size(pos2(86.0, y + 1.0), vec2(174.0, 129.0)), None, white);
+        }
+        img(&lp, &thumb, Rect::from_min_size(pos2(92.0, y + 8.0), vec2(160.0, 96.0)), None, white);
+        let (fg, band) = if sel { (Color32::BLACK, [244, 98, 0]) } else { (white, [95, 95, 95]) };
+        text(&lp, pos2(168.0, y + 119.0), Align2::CENTER_CENTER, &format!("Số khung: {count}"), theme::regular(15.0), fg, Backdrop::Flat(band));
+        let r = ui.interact(card.intersect(LIST), id.with(("card", k)), Sense::click());
+        if r.clicked() && !s.frozen && !sel {
+            pick_card = Some(k);
+        }
+    }
+    if let Some(k) = pick_card {
+        st.cur = k;
+        st.selected = 0;
+        st.base = 0;
+        st.canvas = Playhead::default();
+        st.thumb = Playhead::default();
+        st.edit_delay = None;
+        st.last_pt = None;
+    }
 
     for (label, cx, hit) in [(kb(803), 106.0, Rect::from_min_max(pos2(71.0, 675.0), pos2(140.0, 719.0))), (kb(804), 175.0, Rect::from_min_max(pos2(142.0, 675.0), pos2(210.0, 719.0)))] {
         let r = ui.interact(hit, id.with(("lcdleft", cx as i32)), Sense::click());
@@ -429,8 +532,14 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     for x in [140.5, 210.5] {
         p.line_segment([pos2(x, 690.0), pos2(x, 711.0)], Stroke::new(1.0_f32, Color32::from_gray(0x5A)));
     }
-    // "Xóa" (delete) is disabled here.
-    text(&p, pos2(246.0, 700.0), Align2::CENTER_CENTER, &kb(805), theme::regular(18.0), Color32::from_gray(0x86), Backdrop::Panel(BAR_ALPHA));
+    // "Xóa" deletes the selected animation; greyed while it is the only one (as in the reference).
+    let can_del = !s.frozen && cards.len() > 1;
+    let dr = ui.interact(Rect::from_min_max(pos2(212.0, 675.0), pos2(288.0, 719.0)), id.with("lcd_del"), Sense::click());
+    if dr.clicked() && can_del {
+        act = Some(Act::DeleteCard);
+    }
+    let del_col = if !can_del { Color32::from_gray(0x86) } else if s.hovered(&dr) { ACCENT } else { white };
+    text(&p, pos2(246.0, 700.0), Align2::CENTER_CENTER, &kb(805), if can_del { theme::semibold(18.0) } else { theme::regular(18.0) }, del_col, Backdrop::Panel(BAR_ALPHA));
 
     // ---- Centre toolbar -----------------------------------------------------------------
     let tb = theme::semibold(16.0);
@@ -596,6 +705,8 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     SCROLL_PROBE.with(|p| p.set((st.base, maxb)));
     #[cfg(test)]
     DOC_PROBE.with(|p| *p.borrow_mut() = Some(doc.clone()));
+    #[cfg(test)]
+    CARDS_PROBE.with(|c| c.set(lib.lock().unwrap().len()));
     let thumb_x = if s.frozen || maxb == 0 { TRACK_X0 } else { TRACK_X0 + travel * st.base as f32 / maxb as f32 };
     p.line_segment([pos2(TRACK_X0, 662.5), pos2(TRACK_X1, 662.5)], Stroke::new(1.0_f32, Color32::from_gray(36)));
     p.rect_filled(Rect::from_min_size(pos2(thumb_x, 660.0), vec2(THUMB_W, 5.0)), 2.5, Color32::from_rgb(221, 198, 19));
@@ -849,7 +960,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                 if d.rgba.len() > 1 {
                     d.rgba.remove(n);
                     d.delays.remove(n);
-                    d.tex.remove(n);
+                    let _ = d.tex.remove(n);
                     // Indices shifted: the history no longer applies.
                     d.undo.clear();
                     d.dirty = true;
@@ -863,41 +974,93 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     }
 
     // ---- Actions (file dialogs and uploads run here, after all widgets) ------------------------
+    let mut say = |st: &mut State, t: String| st.msg = Some((t, now));
+    // A new card at the end of the list, selected.
+    let add_doc = |st: &mut State, rgba: Vec<Vec<u8>>, delays: Vec<u32>| {
+        let mut d = Doc::from_frames(&ctx, rgba, delays);
+        d.dirty = true;
+        let mut l = lib.lock().unwrap();
+        l.push(Arc::new(Mutex::new(d)));
+        st.cur = l.len() - 1;
+        st.list_top = (l.len() as f32 * CARD_STEP + 21.0 - LIST.height()).max(0.0);
+        st.selected = 0;
+        st.base = 0;
+        st.canvas = Playhead::default();
+        st.thumb = Playhead::default();
+        st.edit_delay = None;
+        st.last_pt = None;
+    };
+    // Import files (dialog or drag-and-drop): each image / GIF becomes one card.
+    let import = |st: &mut State, paths: &[std::path::PathBuf]| -> String {
+        let (mut ok, mut frames, mut bad) = (0, 0, Vec::new());
+        for path in paths {
+            match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| import_bytes(&b)) {
+                Ok((rgba, delays)) => {
+                    ok += 1;
+                    frames += rgba.len();
+                    add_doc(st, rgba, delays);
+                }
+                Err(e) => bad.push(format!("{}: {e}", path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
+            }
+        }
+        let mut m = if ok > 0 { format!("Đã nhập {ok} ảnh ({frames} khung)") } else { String::new() };
+        if !bad.is_empty() {
+            if !m.is_empty() {
+                m.push_str("; ");
+            }
+            m.push_str(&format!("Lỗi nhập {}", bad.join(", ")));
+        }
+        m
+    };
+    if !dropped.is_empty() {
+        let m = import(&mut st, &dropped);
+        say(&mut st, m);
+    }
     if let Some(a) = act {
-        let mut say = |st: &mut State, t: String| st.msg = Some((t, now));
-        let replace = |st: &mut State, rgba: Vec<Vec<u8>>, delays: Vec<u32>, dirty: bool| {
-            let mut d = Doc::from_frames(&ctx, rgba, delays);
-            d.dirty = dirty;
-            *doc.lock().unwrap() = d;
-            st.selected = 0;
-            st.base = 0;
-            st.canvas = Playhead::default();
-            st.thumb = Playhead::default();
-            st.edit_delay = None;
-        };
         match a {
             Act::New => {
                 let b = Doc::black(&ctx);
-                replace(&mut st, b.rgba, b.delays, true);
+                add_doc(&mut st, b.rgba, b.delays);
                 say(&mut st, "Đã tạo ảnh động mới".into());
             }
             Act::Import => {
-                let pick = rfd::FileDialog::new().add_filter("GIF / PNG", &["gif", "png"]).pick_file();
-                if let Some(path) = pick {
-                    let is_gif = path.extension().map_or(false, |e| e.eq_ignore_ascii_case("gif"));
-                    match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| import_bytes(&b, is_gif)) {
-                        Ok((rgba, delays)) => {
-                            let n = rgba.len();
-                            replace(&mut st, rgba, delays, true);
-                            say(&mut st, format!("Đã nhập {n} khung"));
-                        }
-                        Err(e) => say(&mut st, format!("Lỗi nhập: {e}")),
-                    }
+                let pick = rfd::FileDialog::new()
+                    .add_filter("Ảnh (GIF, PNG, JPG, BMP, WebP)", &["gif", "png", "jpg", "jpeg", "bmp", "webp", "ico"])
+                    .add_filter("GIF", &["gif"])
+                    .pick_files();
+                if let Some(paths) = pick {
+                    let m = import(&mut st, &paths);
+                    say(&mut st, m);
                 }
             }
-            Act::Save | Act::Export => {
+            Act::DeleteCard => {
+                let mut l = lib.lock().unwrap();
+                if l.len() > 1 {
+                    l.remove(st.cur);
+                    st.cur = st.cur.min(l.len() - 1);
+                    st.selected = 0;
+                    st.base = 0;
+                    st.canvas = Playhead::default();
+                    st.thumb = Playhead::default();
+                    st.edit_delay = None;
+                    let docs = l.clone();
+                    drop(l);
+                    // Keep the saved list in step with the panel.
+                    if library_dir().map_or(false, |d| d.exists()) {
+                        let _ = save_library(&docs);
+                    }
+                    say(&mut st, "Đã xoá ảnh động".into());
+                }
+            }            Act::Save | Act::Export => {
+                if a == Act::Save {
+                    let docs = lib.lock().unwrap().clone();
+                    match save_library(&docs) {
+                        Ok(dir) => say(&mut st, format!("Đã lưu {} ảnh động vào {}", docs.len(), dir.display())),
+                        Err(e) => say(&mut st, format!("Lỗi lưu GIF: {e}")),
+                    }
+                }
                 let target = if a == Act::Save {
-                    saved_path()
+                    None
                 } else {
                     rfd::FileDialog::new().add_filter("GIF", &["gif"]).set_file_name("animation.gif").save_file()
                 };
@@ -955,6 +1118,8 @@ thread_local! {
     static SCROLL_PROBE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// The edited document of the latest frame, for the tests.
     static DOC_PROBE: std::cell::RefCell<Option<Arc<Mutex<Doc>>>> = const { std::cell::RefCell::new(None) };
+    /// Number of cards in the animation list of the latest frame, for the tests.
+    static CARDS_PROBE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1026,5 +1191,46 @@ mod tests {
         let ok = crate::gditext::draw_into(&mut f, 160, 96, "EK375", &crate::theme::regular(20.0), Color32::WHITE, 40.0, 30.0);
         assert!(ok);
         assert!(f.chunks(4).any(|p| p[0] > 200));
+    }
+
+    #[test]
+    fn dropped_jpg_and_png_become_new_cards_and_delete_removes_one() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut shared = Shared::new(&ctx, false);
+        frame(&ctx, &mut shared, vec![]);
+        let dir = std::env::temp_dir().join("ek375_lcd_import_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbImage::from_pixel(320, 240, image::Rgb([200, 30, 30]));
+        let jpg = dir.join("a.jpg");
+        let png = dir.join("b.png");
+        img.save(&jpg).unwrap();
+        img.save(&png).unwrap();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0))),
+            dropped_files: vec![
+                egui::DroppedFile { path: Some(jpg), ..Default::default() },
+                egui::DroppedFile { path: Some(png), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| show(ui, &mut shared));
+        });
+        frame(&ctx, &mut shared, vec![]);
+        // The last import is selected: one frame, red, fitted 4:3 into 160 x 96 (black bars).
+        let d = doc();
+        let d = d.lock().unwrap();
+        assert_eq!(d.rgba.len(), 1);
+        let px = |x: usize, y: usize| d.rgba[0][(y * 160 + x) * 4..(y * 160 + x) * 4 + 3].to_vec();
+        assert!(px(80, 48)[0] > 180 && px(80, 48)[1] < 60);
+        assert_eq!(px(2, 48), vec![0, 0, 0]);
+        drop(d);
+        // "Xóa" removes the selected card; the previous card (the JPG) is selected next.
+        let probe_cards = || CARDS_PROBE.with(|c| c.get());
+        let n = probe_cards();
+        click(&ctx, &mut shared, pos2(246.0, 700.0));
+        frame(&ctx, &mut shared, vec![]);
+        assert_eq!(probe_cards(), n - 1);
     }
 }
