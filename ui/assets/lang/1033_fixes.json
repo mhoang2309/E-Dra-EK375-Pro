@@ -1,0 +1,22 @@
+{
+  "MAIN.DIALOG": {
+    "1": "Keyboard Management Software"
+  },
+  "KB.DIALOG": {
+    "120": "Disable",
+    "155": "This key cannot be assigned.",
+    "184": "Volume -",
+    "201": "Light on Press",
+    "202": "Off on Press",
+    "205": "Colorful",
+    "269": "Lights Off After",
+    "270": "Never",
+    "507": "Left Mouse Button",
+    "585": "Web Forward",
+    "807": "The number in the red box is the frame delay.\\nAllowed range: 30-500 ms",
+    "814": "Add picture",
+    "815": "Copy selected frame",
+    "827": "Time Sync",
+    "860": "Font size:"
+  }
+}

@@ -9,15 +9,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 pub const VIETNAMESE: u32 = 1066;
-const ENGLISH: u32 = 1033;
+pub const ENGLISH: u32 = 1033;
 
-/// (LCID, native name) of every bundled language.
-pub const LANGUAGES: [(u32, &str); 4] = [
-    (1066, "Tiếng Việt"),
-    (1033, "English"),
-    (1028, "繁體中文"),
-    (2052, "简体中文"),
-];
+/// (LCID, native name) of every bundled language (only Vietnamese and English are shipped).
+pub const LANGUAGES: [(u32, &str); 2] = [(1066, "Tiếng Việt"), (1033, "English")];
 
 static ACTIVE: AtomicU32 = AtomicU32::new(VIETNAMESE);
 
@@ -30,14 +25,33 @@ struct Table {
 fn tables() -> &'static HashMap<u32, Table> {
     static T: OnceLock<HashMap<u32, Table>> = OnceLock::new();
     T.get_or_init(|| {
-        let src: [(u32, &str); 4] = [
-            (1028, include_str!("../assets/lang/1028.json")),
-            (1033, include_str!("../assets/lang/1033.json")),
-            (1066, include_str!("../assets/lang/1066.json")),
-            (2052, include_str!("../assets/lang/2052.json")),
+        // Vendor text (generated, unchanged) with our corrections laid over it: `<LCID>_fixes.json`
+        // fixes mistranslations, inconsistent terms and lengths that overflow the layout.
+        let src: [(u32, &str, &str); 2] = [
+            (1033, include_str!("../assets/lang/1033.json"), include_str!("../assets/lang/1033_fixes.json")),
+            (1066, include_str!("../assets/lang/1066.json"), include_str!("../assets/lang/1066_fixes.json")),
         ];
-        src.iter().map(|&(id, json)| (id, parse_table(json))).collect()
+        src.iter()
+            .map(|&(id, json, fixes)| {
+                let mut t = parse_table(json);
+                let f = parse_table(fixes);
+                t.main.extend(f.main);
+                t.kb.extend(f.kb);
+                (id, t)
+            })
+            .collect()
     })
+}
+
+/// [`kb`] in a given language (used by the layout tests to check both languages).
+pub fn kb_in(lang: u32, id: u32) -> String {
+    let t = tables();
+    for l in [lang, ENGLISH] {
+        if let Some(s) = t.get(&l).and_then(|t| t.kb.get(&id)) {
+            return s.clone();
+        }
+    }
+    format!("#{id}")
 }
 
 /// Switch the UI language (LCID). Unknown ids are ignored.
@@ -71,15 +85,10 @@ pub fn kb(id: u32) -> String {
     lookup(id, |t| &t.kb)
 }
 
-/// Window / start-screen title. The vendor Vietnamese string for MAIN.DIALOG 1
-/// is mistranslated ("driver management software" -> "...quản lý lái xe",
-/// i.e. "vehicle driver management"), so Vietnamese uses a corrected text.
+/// Window / start-screen title (MAIN.DIALOG 1; the vendor Vietnamese "...quản lý lái xe" means
+/// "vehicle driver management" and is corrected in `1066_fixes.json`).
 pub fn app_title() -> String {
-    if language() == VIETNAMESE {
-        "Phần mềm quản lý bàn phím".to_owned()
-    } else {
-        main(1)
-    }
+    main(1)
 }
 
 /// Footer strings of the start screen. The version is the project's, set once in the root
@@ -202,10 +211,35 @@ mod tests {
     fn vietnamese_default_with_fallback() {
         set_language(VIETNAMESE);
         assert_eq!(kb(20), "Tập tin cấu hình");
-        assert_eq!(kb(155), "This key cannot be set."); // missing in 1066 -> English
         assert_eq!(app_title(), "Phần mềm quản lý bàn phím");
-        set_language(1033);
-        assert_eq!(main(1), "Driver Management Software");
-        set_language(VIETNAMESE);
+        assert_eq!(kb_in(ENGLISH, 20), "Configuration File");
+        // Ids without a Vietnamese text fall back to English.
+        assert_eq!(kb_in(VIETNAMESE, 999_999), "#999999");
+    }
+
+    #[test]
+    fn fixes_override_the_vendor_text() {
+        // Vendor 183 / 184 swap "+" and "-" and say "Khối lượng" (mass) for volume.
+        assert_eq!(kb_in(VIETNAMESE, 183), "Tăng âm lượng");
+        assert_eq!(kb_in(VIETNAMESE, 184), "Giảm âm lượng");
+        assert_eq!(kb_in(VIETNAMESE, 60), "Áp dụng");
+        assert_eq!(kb_in(VIETNAMESE, 155), "Không thể gán phím này.");
+        assert_eq!(kb_in(ENGLISH, 827), "Time Sync");
+        // Only Vietnamese and English are bundled.
+        assert_eq!(LANGUAGES.len(), 2);
+        set_language(2052);
+        assert!(LANGUAGES.iter().any(|&(id, _)| id == language()));
+    }
+
+    #[test]
+    fn every_vietnamese_fix_has_an_english_original() {
+        let t = tables();
+        let (vi, en) = (&t[&VIETNAMESE], &t[&ENGLISH]);
+        for id in vi.kb.keys() {
+            assert!(en.kb.contains_key(id), "KB {id} has no English text");
+        }
+        for id in vi.main.keys() {
+            assert!(en.main.contains_key(id), "MAIN {id} has no English text");
+        }
     }
 }

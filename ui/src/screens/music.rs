@@ -153,7 +153,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     // Profile list: one selected row.
     p.rect_filled(rect(71.0_f32, 100.0_f32, 219.0_f32, 27.0_f32), 0.0_f32, ACCENT);
     p.circle_filled(pos2(95.0_f32, 114.0_f32), 7.0_f32, Color32::WHITE);
-    gditext::text(&p, pos2(122.0_f32, 114.0_f32), Align2::LEFT_CENTER, "Kế hoạch cấu hình", theme::semibold(16.0_f32), Color32::WHITE, Backdrop::flat(ACCENT));
+    gditext::text(&p, pos2(122.0_f32, 114.0_f32), Align2::LEFT_CENTER, if crate::strings::language() == crate::strings::VIETNAMESE { "Cấu hình mặc định" } else { "Default profile" }, theme::semibold(16.0_f32), Color32::WHITE, Backdrop::flat(ACCENT));
 
     // Bottom panel.
     s.tint(&p, rect(300.0_f32, 430.0_f32, 890.0_f32, 289.0_f32), PANEL_ALPHA);

@@ -92,10 +92,11 @@ pub fn rename(kind: &str, old: &str, new: &str) -> Option<String> {
     Some(new)
 }
 
-/// Unused name "Profile N".
+/// Unused name "Cấu hình N" ("Profile N" in English).
 pub fn fresh_name(kind: &str) -> String {
     let have = list(kind);
-    (1..).map(|n| format!("Profile {n}")).find(|n| !have.contains(n)).unwrap()
+    let word = if crate::strings::language() == crate::strings::VIETNAMESE { "Cấu hình" } else { "Profile" };
+    (1..).map(|n| format!("{word} {n}")).find(|n| !have.contains(n)).unwrap()
 }
 
 pub fn export(kind: &str, name: &str, colors: &KeyColors) -> PathBuf {
