@@ -114,59 +114,33 @@ pub fn key_rect(k: usize) -> eframe::egui::Rect {
     eframe::egui::Rect::from_min_size(Pos2::new(x as f32, y as f32), eframe::egui::vec2(w as f32, h as f32))
 }
 
-/// Darkest legend pixel of the plain keyboard render (what `Legend` colours replace).
-const DARK: [i32; 3] = [9, 10, 12];
-
 /// Per-key legend coverage computed once from the keyboard render, so recolouring (static
 /// legends or live colours) is a cheap pixel blend without decoding the PNG again.
 struct Prepared {
     base: ColorImage,
-    /// Per key (same order as `KEYS`): (pixel index, legend coverage 0.3..=1).
-    keys: Vec<Vec<(usize, f32)>>,
+    /// Per key (same order as `KEYS`): (pixel index, legend coverage 0..=1, what shows through
+    /// the legend in `base`). The legends are see-through cut-outs of the keyboard PNG (alpha <
+    /// 255) on every cap, dark or blue; the original lights them with the key colour.
+    keys: Vec<Vec<(usize, f32, [u8; 3])>>,
 }
 
 fn prepare(s: &Shared) -> Prepared {
     let img = skin::decode(skin::skin!("keyboard/img_keyboard_k870T.png"));
-    let out = skin::blend_crop(&s.assets, &img, (0, 0, img.width(), img.height()), (KEYBOARD_POS.x as i32, KEYBOARD_POS.y as i32), Backdrop::Bkg);
+    let pos = (KEYBOARD_POS.x as i32, KEYBOARD_POS.y as i32);
+    let out = skin::blend_crop(&s.assets, &img, (0, 0, img.width(), img.height()), pos, Backdrop::Bkg);
     let w = img.width() as i32;
     let mut keys = Vec::with_capacity(KEYS.len());
     for &(kx, ky, kw, kh, _) in KEYS.iter() {
         let mut cover = Vec::new();
         let (y0, y1, x0, x1) = (ky.max(0), (ky + kh).min(img.height() as i32), kx.max(0), (kx + kw).min(w));
-        // Cap colour of this key: mean of its clearly blue-ish bright pixels.
-        let (mut sum, mut n) = ([0f32; 3], 0f32);
         for y in y0..y1 {
             for x in x0..x1 {
-                let q = out.pixels[(y * w + x) as usize];
-                if q.b() as i32 - q.r() as i32 >= 44 && q.g() >= 0x55 {
-                    sum[0] += q.r() as f32;
-                    sum[1] += q.g() as f32;
-                    sum[2] += q.b() as f32;
-                    n += 1.0;
+                let a = img.get_pixel(x as u32, y as u32).0[3];
+                if a >= 250 {
+                    continue;
                 }
-            }
-        }
-        if n >= 20.0 {
-            let cap = [sum[0] / n, sum[1] / n, sum[2] / n];
-            let dir = [cap[0] - DARK[0] as f32, cap[1] - DARK[1] as f32, cap[2] - DARK[2] as f32];
-            let norm2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let idx = (y * w + x) as usize;
-                    let px = out.pixels[idx];
-                    let (r, g, b) = (px.r() as f32, px.g() as f32, px.b() as f32);
-                    // Least-squares coverage of the dark legend over the cap colour.
-                    let a = ((cap[0] - r) * dir[0] + (cap[1] - g) * dir[1] + (cap[2] - b) * dir[2]) / norm2;
-                    // Pixels far from the cap<->legend line (bevels, shadows) are left alone.
-                    let e = [cap[0] - dir[0] * a - r, cap[1] - dir[1] * a - g, cap[2] - dir[2] * a - b];
-                    if (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt() > 14.0 {
-                        continue;
-                    }
-                    let alpha = a.clamp(0.0, 1.0);
-                    if alpha >= 0.3 {
-                        cover.push((idx, alpha));
-                    }
-                }
+                let bg = skin::backdrop_px(&s.assets, Backdrop::Bkg, pos.0 + x, pos.1 + y);
+                cover.push(((y * w + x) as usize, 1.0 - a as f32 / 255.0, bg));
             }
         }
         keys.push(cover);
@@ -189,10 +163,11 @@ fn compose(p: &Prepared, colour: impl Fn(usize) -> [u8; 3]) -> ColorImage {
     let mut out = p.base.clone();
     for (k, cover) in p.keys.iter().enumerate() {
         let c = colour(k);
-        for &(idx, alpha) in cover {
+        for &(idx, cov, bg) in cover {
             let px = out.pixels[idx];
-            let f = |v: u8, d: i32, t: u8| (v as f32 + alpha * (t as i32 - d) as f32).round().clamp(0.0, 255.0) as u8;
-            out.pixels[idx] = Color32::from_rgb(f(px.r(), DARK[0], c[0]), f(px.g(), DARK[1], c[1]), f(px.b(), DARK[2], c[2]));
+            // Replace the backdrop seen through the cut-out by the key colour.
+            let f = |v: u8, d: u8, t: u8| (v as f32 + cov * (t as f32 - d as f32)).round().clamp(0.0, 255.0) as u8;
+            out.pixels[idx] = Color32::from_rgb(f(px.r(), bg[0], c[0]), f(px.g(), bg[1], c[1]), f(px.b(), bg[2], c[2]));
         }
     }
     out

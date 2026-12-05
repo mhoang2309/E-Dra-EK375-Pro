@@ -35,7 +35,7 @@ fn white_over(d: [u8; 3], a: u8) -> [u8; 3] {
     [0, 1, 2].map(|i| ((255 * a + d[i] as u32 * (255 - a) + 127) / 255) as u8)
 }
 
-fn backdrop_px(assets: &Assets, bd: Backdrop, x: i32, y: i32) -> [u8; 3] {
+pub(crate) fn backdrop_px(assets: &Assets, bd: Backdrop, x: i32, y: i32) -> [u8; 3] {
     backdrop_px_img(&assets.bkg, bd, x, y)
 }
 
