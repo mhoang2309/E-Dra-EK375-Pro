@@ -83,6 +83,16 @@ impl Doc {
         }
     }
 
+    /// Insert a frame at `at` (the history's frame indices shift, so it is cleared).
+    fn insert(&mut self, ctx: &egui::Context, at: usize, rgba: Vec<u8>, delay: u32) {
+        let t = ctx.load_texture(format!("lcd_frame{at}"), ColorImage::from_rgba_unmultiplied([160, 96], &rgba), TextureOptions::NEAREST);
+        self.rgba.insert(at, rgba);
+        self.delays.insert(at, delay);
+        self.tex.insert(at, t);
+        self.undo.clear();
+        self.dirty = true;
+    }
+
     fn black(ctx: &egui::Context) -> Doc {
         Doc::from_frames(ctx, vec![ek375::lcd::fit_frame(&[], 0, 0)], vec![100])
     }
@@ -219,6 +229,9 @@ struct State {
 #[derive(Clone, Copy, PartialEq)]
 enum Edit {
     Text,
+    /// Insert a black frame after the selected one.
+    NewFrame,
+    /// Insert a copy of the selected frame after it.
     CopyPrev,
     Undo,
     Delete,
@@ -570,8 +583,9 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     // ---- Canvas -------------------------------------------------------------------------
     let shown_idx = if st.preview { st.canvas.cur } else { st.selected }.min(nframes - 1);
     let shown = &tex.frames[shown_idx];
-    // The frame fills the canvas (aspect kept, nearest-neighbour) for viewing and editing.
-    let k = (CANVAS.width() / 160.0).min(CANVAS.height() / 96.0);
+    // The frame is enlarged by the largest whole factor that fits (3x: 480 x 288), nearest-
+    // neighbour, so every TFT pixel is an equal sharp square (no blur, no uneven pixels).
+    let k = (CANVAS.width() / 160.0).min(CANVAS.height() / 96.0).floor().max(1.0);
     let ir = Rect::from_center_size(CANVAS.center(), vec2(160.0 * k, 96.0 * k));
     let ir = Rect::from_min_size(pos2(ir.min.x.round(), ir.min.y.round()), ir.size());
     img(&p, shown, ir, None, white);
@@ -765,14 +779,19 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     }
     // Edit tools: enabled on the "Sửa đổi" tab (the reference screenshot shows them greyed).
     let editable = !s.frozen && !st.preview;
+    let (can_undo, can_delete) = {
+        let d = doc.lock().unwrap();
+        (!d.undo.is_empty(), d.rgba.len() > 1)
+    };
     for (i, cx) in [747.0, 777.0, 806.0, 836.0, 868.0, 898.0].iter().enumerate() {
-        // Tooltips: 813 add text, 815 copy previous frame, 816 brush, 885 undo, 817 eraser, 818 delete frame.
+        // Tooltips: 814 new frame, 815 copy previous frame, 816 brush, 885 undo, 817 eraser, 818 delete frame.
         let tip_r = Rect::from_center_size(pos2(*cx, 697.5), vec2(26.0, 26.0));
         let tip_resp = ui.interact(tip_r, id.with(("edit_icon", i)), Sense::click());
-        crate::widgets::tip::show(ui, s, &tip_resp, &kb([813, 815, 816, 885, 817, 818][i]));
-        if editable && tip_resp.clicked() {
+        crate::widgets::tip::show(ui, s, &tip_resp, &kb([814, 815, 816, 885, 817, 818][i]));
+        let enabled = editable && match i { 3 => can_undo, 5 => can_delete, _ => true };
+        if enabled && tip_resp.clicked() {
             match i {
-                0 => edit = Some(Edit::Text),
+                0 => edit = Some(Edit::NewFrame),
                 1 => edit = Some(Edit::CopyPrev),
                 2 => st.tool = if st.tool == 1 { 0 } else { 1 },
                 3 => edit = Some(Edit::Undo),
@@ -781,7 +800,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
             }
         }
         let active = (i == 2 && st.tool == 1) || (i == 4 && st.tool == 2);
-        let frame = if !editable { 3 } else if active { 2 } else if s.hovered(&tip_resp) { 1 } else { 0 };
+        let frame = if !enabled { 3 } else if active { 2 } else if s.hovered(&tip_resp) { 1 } else { 0 };
         let t = &tex.edit_icons[i];
         let w = t.size()[0] as f32 / 4.0;
         let ir = Rect::from_center_size(pos2(*cx, 697.5), vec2(w, t.size()[1] as f32));
@@ -948,12 +967,17 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                     }
                 }
             }
-            Edit::CopyPrev => {
-                if n > 0 {
-                    d.snapshot(n);
-                    let prev = d.rgba[n - 1].clone();
-                    d.rgba[n] = prev;
-                    d.refresh(n);
+            Edit::NewFrame | Edit::CopyPrev => {
+                if !d.rgba.is_empty() && d.rgba.len() < ek375::lcd::MAX_FRAMES {
+                    let (px, delay) = if e == Edit::NewFrame { (ek375::lcd::fit_frame(&[], 0, 0), d.delays[n]) } else { (d.rgba[n].clone(), d.delays[n]) };
+                    d.insert(&ctx, n + 1, px, delay);
+                    st.selected = n + 1;
+                    st.canvas = Playhead { cur: st.selected, next_at: 0.0 };
+                    st.edit_delay = None;
+                    // Keep the new frame visible in the filmstrip.
+                    if st.selected >= st.base + ITEM_X.len() {
+                        st.base = st.selected + 1 - ITEM_X.len();
+                    }
                 }
             }
             Edit::Undo => {
@@ -1238,6 +1262,23 @@ mod tests {
         drop(d);
         // A one-frame image fills one filmstrip slot, not all four.
         assert_eq!(STRIP_PROBE.with(|c| c.get()), 1);
+        // With a single frame: copy duplicates it, "+" adds a black frame, the brush paints the
+        // new frame, delete removes it again.
+        let red = doc().lock().unwrap().rgba[0].clone();
+        click(&ctx, &mut shared, pos2(777.0, 697.5));
+        assert_eq!(doc().lock().unwrap().rgba.len(), 2);
+        assert_eq!(doc().lock().unwrap().rgba[1], red);
+        click(&ctx, &mut shared, pos2(747.0, 697.5));
+        assert_eq!(doc().lock().unwrap().rgba.len(), 3);
+        assert_eq!(&doc().lock().unwrap().rgba[2][(48 * 160 + 80) * 4..(48 * 160 + 80) * 4 + 3], &[0, 0, 0]);
+        click(&ctx, &mut shared, pos2(806.0, 697.5));
+        click(&ctx, &mut shared, pos2(613.0, 306.0));
+        assert_eq!(&doc().lock().unwrap().rgba[2][(48 * 160 + 80) * 4..(48 * 160 + 80) * 4 + 3], &[255, 255, 255]);
+        click(&ctx, &mut shared, pos2(806.0, 697.5));
+        click(&ctx, &mut shared, pos2(898.0, 697.5));
+        assert_eq!(doc().lock().unwrap().rgba.len(), 2);
+        frame(&ctx, &mut shared, vec![]);
+        assert_eq!(STRIP_PROBE.with(|c| c.get()), 2);
         // "Xóa" removes the selected card; the previous card (the JPG) is selected next.
         let probe_cards = || CARDS_PROBE.with(|c| c.get());
         let n = probe_cards();
