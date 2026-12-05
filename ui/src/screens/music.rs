@@ -1,22 +1,194 @@
 //! Music rhythm screen (reference: docs/ref-screens/08_music.png). Profile toolbar and
-//! list on the left, keyboard render, and a bottom panel with two dropdowns and two sliders.
+//! list on the left, keyboard render, and a bottom panel with the two mode lists, the user
+//! colours of the custom modes, and the amplitude / speed / background brightness sliders.
+//!
+//! Both lists offer every mode of [`ek375::music`]: the original's four entries come first (in
+//! the original's order), then its other image modes and the modes added by this rebuild
+//! (custom colour / gradient, colour by loudness, peak hold, bass pulse). The choices are kept
+//! in `%APPDATA%\ek375\music.json`.
 use crate::widgets::skin::Backdrop;
 use crate::gditext;
 use super::Shared;
 use crate::assets::{state, Baked};
-use crate::strings::kb;
+use crate::strings::{kb, language, VIETNAMESE};
 use crate::theme::{self, ACCENT, PANEL_ALPHA};
 use crate::widgets::keyboard;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Shape, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Shape, Stroke, Ui};
+use ek375::music::{self as m, Rgb, Settings};
 use std::cell::RefCell;
+use std::path::PathBuf;
 
 const BAR: Color32 = Color32::from_rgb(0x3D, 0x3D, 0x3D);
 const TRACK: Color32 = Color32::from_rgb(0x59, 0x59, 0x59);
 const FILL: Color32 = Color32::from_rgb(0xE3, 0x5A, 0x00);
+const POPUP: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2B);
+const ROW_HOVER: Color32 = Color32::from_rgb(0x55, 0x55, 0x55);
 
 const ADD_PNG: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/skins/theme1/imgbtn_add.png");
 const DEL_PNG: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/skins/theme1/imgbtn_del.png");
 const EDIT_PNG: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/skins/theme1/imgbtn_edit.png");
+
+/// Visualisation list: the original's four (spectrum cycle, rainbow, rainbow reverse, colour
+/// wheel), then the gradients, colour cycles, solid colours and the added modes.
+pub const FORE_MODES: [u32; 25] = [18, 15, 16, 17, 13, 14, 9, 10, 11, 12, 19, 20, 1, 2, 3, 4, 5, 6, 7, 8, 22, 21, 23, 24, 25];
+/// Background list: the original's four (none, white, red, orange), the other solid colours,
+/// gradients, animated modes and the two custom ones.
+pub const BACK_MODES: [u32; 23] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
+
+/// Default slider positions: amplitude 30 (the original's), speed = the original's fixed speed.
+const AMP_DEFAULT: f32 = 0.0206;
+const AMP_SCALE: f32 = 1455.0;
+const SPEED_MAX: f32 = 1000.0;
+
+/// Name of `mode` in the current language: the original's strings where it has one.
+pub fn mode_name(mode: u32) -> String {
+    let vi = language() == VIETNAMESE;
+    let own = |v: &str, e: &str| if vi { v.to_owned() } else { e.to_owned() };
+    match mode {
+        0..=8 => kb(670 + mode),
+        9 => kb(679),
+        10 => own("Xanh lá/Trắng/Đỏ", "Green/White/Red"),
+        11 => own("Xanh dương/Lục lam/Trắng", "Blue/Cyan/White"),
+        12 => own("Đỏ/Trắng/Xanh dương", "Red/White/Blue"),
+        13 => own("Cầu vồng dọc", "Vertical Rainbow"),
+        14 => own("Cầu vồng dọc đảo ngược", "Vertical Rainbow Reverse"),
+        15..=18 => kb(670 + mode),
+        19 => own("Đổi màu liên tục", "Color Cycle"),
+        20 => own("Đổi màu dịu", "Soft Color Cycle"),
+        m::MODE_CUSTOM_COLOR => own("Màu tùy chọn", "Custom Color"),
+        m::MODE_CUSTOM_GRADIENT => own("Dải màu tùy chọn", "Custom Gradient"),
+        m::MODE_LOUDNESS => own("Màu theo độ to", "Color by Loudness"),
+        m::MODE_PEAK_HOLD => own("Giữ đỉnh sóng", "Peak Hold"),
+        m::MODE_BASS_PULSE => own("Nháy theo tiếng bass", "Bass Pulse"),
+        _ => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Saved choices
+// ---------------------------------------------------------------------------------------------
+
+/// Everything the screen lets the user choose (slider positions as 0..1 fractions).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Choices {
+    pub fore: u32,
+    pub back: u32,
+    pub amplitude: f32,
+    pub brightness: f32,
+    pub speed: f32,
+    pub fore_colors: [Rgb; 3],
+    pub back_color: Rgb,
+}
+
+impl Default for Choices {
+    fn default() -> Self {
+        let d = Settings::default();
+        Self {
+            fore: d.fore_mode,
+            back: d.back_mode,
+            amplitude: AMP_DEFAULT,
+            brightness: 1.0,
+            speed: d.speed / SPEED_MAX,
+            fore_colors: d.fore_colors,
+            back_color: d.back_color,
+        }
+    }
+}
+
+impl Choices {
+    pub fn amplitude_value(&self) -> i32 {
+        (self.amplitude * AMP_SCALE).round() as i32
+    }
+
+    pub fn settings(&self) -> Settings {
+        Settings {
+            fore_mode: self.fore,
+            back_mode: self.back,
+            back_brightness: (self.brightness * 100.0).round() as i32,
+            amplitude: self.amplitude_value(),
+            speed: self.speed * SPEED_MAX,
+            fore_colors: self.fore_colors,
+            back_color: self.back_color,
+        }
+    }
+
+    fn hex(c: Rgb) -> String {
+        format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+    }
+
+    fn unhex(s: &str) -> Option<Rgb> {
+        let v = u32::from_str_radix(s.get(..6)?, 16).ok()?;
+        Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+    }
+
+    pub fn serialize(&self) -> String {
+        let f = self.fore_colors.map(Self::hex).join(",");
+        format!(
+            "{{\n  \"fore\": {},\n  \"back\": {},\n  \"amplitude\": {:.4},\n  \"brightness\": {:.4},\n  \"speed\": {:.4},\n  \"fore_colors\": \"{f}\",\n  \"back_color\": \"{}\"\n}}\n",
+            self.fore, self.back, self.amplitude, self.brightness, self.speed, Self::hex(self.back_color)
+        )
+    }
+
+    /// Reads what it can; anything missing or out of range keeps its default.
+    pub fn parse(text: &str) -> Self {
+        let mut c = Self::default();
+        let raw = |k: &str| -> Option<String> {
+            let rest = text.split(&format!("\"{k}\"")).nth(1)?;
+            let v = rest.split_once(':')?.1.trim_start();
+            Some(v.trim_start_matches('"').chars().take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | ',')).collect())
+        };
+        let frac = |k: &str| raw(k).and_then(|v| v.trim_end_matches(',').parse::<f32>().ok()).filter(|v| (0.0..=1.0).contains(v));
+        if let Some(v) = raw("fore").and_then(|v| v.trim_end_matches(',').parse().ok()).filter(|v| FORE_MODES.contains(v)) {
+            c.fore = v;
+        }
+        if let Some(v) = raw("back").and_then(|v| v.trim_end_matches(',').parse().ok()).filter(|v| BACK_MODES.contains(v)) {
+            c.back = v;
+        }
+        c.amplitude = frac("amplitude").unwrap_or(c.amplitude);
+        c.brightness = frac("brightness").unwrap_or(c.brightness);
+        c.speed = frac("speed").unwrap_or(c.speed);
+        if let Some(v) = raw("fore_colors") {
+            let cols: Vec<Rgb> = v.split(',').filter_map(Self::unhex).collect();
+            if let [a, b, d] = cols[..] {
+                c.fore_colors = [a, b, d];
+            }
+        }
+        if let Some(v) = raw("back_color").and_then(|v| Self::unhex(&v)) {
+            c.back_color = v;
+        }
+        c
+    }
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("ek375").join("music.json"))
+}
+
+fn load() -> Choices {
+    prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).map_or_else(Choices::default, |t| Choices::parse(&t))
+}
+
+fn save(c: &Choices) {
+    let Some(p) = prefs_path() else { return };
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&p, c.serialize()) {
+        eprintln!("[music] save {}: {e}", p.display());
+    }
+}
+
+/// Screen state kept between frames.
+#[derive(Clone)]
+struct State {
+    c: Choices,
+    /// Choices last written to disk.
+    saved: Choices,
+    /// Open list (0 visualisation, 1 background) and whether it was opened this frame.
+    open: Option<(usize, bool)>,
+    /// Colour being edited: 0..=2 visualisation colours, 3 background colour.
+    picking: Option<usize>,
+}
 
 thread_local! {
     /// Profile toolbar icons (add, delete, edit), baked once on first use.
@@ -27,108 +199,146 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
 }
 
-fn remembered<T: Clone + Send + Sync + 'static>(ui: &Ui, key: &str, default: T) -> T {
-    let id = ui.id().with(key);
-    ui.data(|d| d.get_temp::<T>(id)).unwrap_or(default)
+fn c32(c: Rgb) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
 }
 
-fn remember<T: Clone + Send + Sync + 'static>(ui: &Ui, key: &str, v: T) {
-    let id = ui.id().with(key);
-    ui.data_mut(|d| d.insert_temp(id, v));
-}
+// ---------------------------------------------------------------------------------------------
+// Widgets
+// ---------------------------------------------------------------------------------------------
 
-/// Dropdown box: click to open the list, click an entry to pick it. Returns the selected index.
-fn dropdown(ui: &mut Ui, r: Rect, key: &str, items: &[String]) -> usize {
-    let sel: usize = remembered(ui, key, 0).min(items.len().saturating_sub(1));
-    let id = ui.id().with(key);
+/// Closed list box showing `modes[*sel]`; a click opens the list above it (it has more entries
+/// than fit below). Returns true when the selection changed.
+fn dropdown(ui: &mut Ui, s: &Shared, r: Rect, which: usize, st: &mut State, modes: &[u32]) -> bool {
+    let id = Id::new("music_list").with(which);
     let resp = ui.interact(r, id, Sense::click());
-    let open_id = id.with("open");
-    let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     if resp.clicked() {
-        open = !open;
+        st.open = if st.open.map(|o| o.0) == Some(which) { None } else { Some((which, true)) };
     }
+    let cur = if which == 0 { &mut st.c.fore } else { &mut st.c.back };
     let p = ui.painter().clone();
-    p.rect_filled(r, 0.0_f32, BAR);
-    p.rect_stroke(r.shrink(0.5_f32), 0.0_f32, Stroke::new(1.0_f32, Color32::from_rgb(0xCC, 0xCC, 0xCC)));
-    gditext::text(&p, pos2(r.min.x + 5.0_f32, r.center().y - 1.0_f32), Align2::LEFT_CENTER, &items[sel], theme::regular(15.0_f32), Color32::WHITE, Backdrop::flat(BAR));
-    let c = pos2(r.max.x - 13.0_f32, r.center().y);
-    p.add(Shape::convex_polygon(
-        vec![pos2(c.x - 5.0_f32, c.y - 3.0_f32), pos2(c.x + 5.0_f32, c.y - 3.0_f32), pos2(c.x, c.y + 3.0_f32)],
-        Color32::WHITE,
-        Stroke::NONE,
-    ));
+    p.rect_filled(r, 0.0, BAR);
+    p.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.0_f32, Color32::from_rgb(0xCC, 0xCC, 0xCC)));
+    gditext::text_fit(&p, pos2(r.min.x + 5.0, r.center().y - 1.0), Align2::LEFT_CENTER, mode_name(*cur), theme::regular(15.0), r.width() - 30.0, Color32::WHITE, Backdrop::flat(BAR));
+    let c = pos2(r.max.x - 13.0, r.center().y);
+    p.add(Shape::convex_polygon(vec![pos2(c.x - 5.0, c.y - 3.0), pos2(c.x + 5.0, c.y - 3.0), pos2(c.x, c.y + 3.0)], Color32::WHITE, Stroke::NONE));
 
-    let mut sel = sel;
-    if open {
-        let mut picked = None;
-        let area = egui::Area::new(id.with("popup"))
-            .fixed_pos(r.left_bottom())
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(0x2B, 0x2B, 0x2B))
-                    .stroke(Stroke::new(1.0_f32, Color32::WHITE))
-                    .show(ui, |ui| {
-                        ui.set_width(r.width());
-                        for (i, it) in items.iter().enumerate() {
-                            let (row, hit) = ui.allocate_exact_size(vec2(r.width(), 26.0_f32), Sense::click());
-                            if hit.hovered() {
-                                ui.painter().rect_filled(row, 0.0_f32, Color32::from_rgb(0x55, 0x55, 0x55));
-                            }
-                            gditext::text(
-                                ui.painter(),
-                                pos2(row.min.x + 7.0_f32, row.center().y),
-                                Align2::LEFT_CENTER,
-                                it,
-                                theme::regular(15.0_f32),
-                                Color32::WHITE,
-                                Backdrop::flat(if hit.hovered() { Color32::from_rgb(0x55, 0x55, 0x55) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) }),
-                            );
-                            if hit.clicked() {
-                                picked = Some(i);
-                            }
+    let Some((open, first)) = st.open.filter(|o| o.0 == which) else { return false };
+    let mut picked = None;
+    let area = egui::Area::new(id.with("popup"))
+        .fixed_pos(r.left_top())
+        .pivot(Align2::LEFT_BOTTOM)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::none().fill(POPUP).stroke(Stroke::new(1.0_f32, Color32::WHITE)).show(ui, |ui| {
+                ui.set_width(r.width());
+                egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    for &mode in modes {
+                        let (row, hit) = ui.allocate_exact_size(vec2(r.width() - 2.0, 26.0), Sense::click());
+                        let sel = mode == *cur;
+                        let fill = if sel { ACCENT } else if s.hovered(&hit) { ROW_HOVER } else { POPUP };
+                        ui.painter().rect_filled(row, 0.0, fill);
+                        gditext::text_fit(ui.painter(), pos2(row.min.x + 7.0, row.center().y), Align2::LEFT_CENTER, mode_name(mode), theme::regular(15.0), row.width() - 14.0, Color32::WHITE, Backdrop::flat(fill));
+                        if sel && first {
+                            hit.scroll_to_me(Some(egui::Align::Center));
                         }
-                    });
+                        if hit.clicked() {
+                            picked = Some(mode);
+                        }
+                    }
+                });
             });
-        if let Some(i) = picked {
-            sel = i;
-            open = false;
-        }
-        if ui.input(|i| i.pointer.primary_clicked()) && !area.response.hovered() && !resp.hovered() {
-            open = false;
-        }
+        });
+    st.open = Some((open, false));
+    let changed = picked.is_some_and(|v| v != *cur);
+    if let Some(v) = picked {
+        *cur = v;
+        st.open = None;
+    } else if !first && ui.input(|i| i.pointer.primary_clicked()) && !area.response.hovered() && !resp.hovered() {
+        st.open = None;
     }
-    ui.data_mut(|d| d.insert_temp(open_id, open));
-    remember(ui, key, sel);
-    sel
+    changed
 }
 
-/// Horizontal slider with an orange fill up to a white thumb. `frac` is 0..1; the
-/// thumb travels between 8 px inside each end of `track`. Returns the new fraction.
-fn slider(ui: &mut Ui, track: Rect, key: &str, default: f32) -> f32 {
-    let id = ui.id().with(key);
-    let hit = ui.interact(track.expand2(vec2(0.0_f32, 10.0_f32)), id, Sense::click_and_drag());
-    let mut f: f32 = remembered(ui, key, default);
+/// Horizontal slider with an orange fill up to a white thumb; `f` is 0..1, the thumb travels
+/// between 8 px inside each end of `track`.
+fn slider(ui: &mut Ui, track: Rect, key: &str, f: &mut f32) {
+    let hit = ui.interact(track.expand2(vec2(0.0, 10.0)), Id::new("music_slider").with(key), Sense::click_and_drag());
     if hit.dragged() || hit.clicked() {
         if let Some(pos) = hit.interact_pointer_pos() {
-            f = ((pos.x - track.min.x - 8.0_f32) / (track.width() - 16.0_f32)).clamp(0.0_f32, 1.0_f32);
+            *f = ((pos.x - track.min.x - 8.0) / (track.width() - 16.0)).clamp(0.0, 1.0);
         }
     }
-    remember(ui, key, f);
     let cy = track.center().y;
-    let tx = track.min.x + 8.0_f32 + f * (track.width() - 16.0_f32);
+    let tx = track.min.x + 8.0 + *f * (track.width() - 16.0);
     let p = ui.painter();
-    p.rect_filled(Rect::from_min_max(pos2(track.min.x, cy - 4.0_f32), pos2(track.max.x, cy + 4.0_f32)), 0.0_f32, TRACK);
-    p.rect_filled(Rect::from_min_max(pos2(track.min.x, cy - 4.0_f32), pos2(tx, cy + 4.0_f32)), 0.0_f32, FILL);
-    p.circle_filled(pos2(tx, cy), 7.0_f32, Color32::WHITE);
-    f
+    p.rect_filled(Rect::from_min_max(pos2(track.min.x, cy - 4.0), pos2(track.max.x, cy + 4.0)), 0.0, TRACK);
+    p.rect_filled(Rect::from_min_max(pos2(track.min.x, cy - 4.0), pos2(tx, cy + 4.0)), 0.0, FILL);
+    p.circle_filled(pos2(tx, cy), 7.0, Color32::WHITE);
 }
 
+/// Colour boxes of the custom modes, right-aligned to `right` on the label row at `y`.
+/// `slots` are indices into `colors` (0..=2 visualisation, 3 background).
+fn swatches(ui: &mut Ui, s: &Shared, st: &mut State, right: f32, y: f32, slots: &[usize]) {
+    let vi = language() == VIETNAMESE;
+    let tips: [&str; 4] = if vi {
+        ["Màu khi nhạc nhỏ (dưới)", "Màu ở giữa", "Màu khi nhạc to (trên)", "Màu nền"]
+    } else {
+        ["Colour for quiet (bottom)", "Middle colour", "Colour for loud (top)", "Background colour"]
+    };
+    for (k, &slot) in slots.iter().enumerate() {
+        let r = rect(right - 26.0 * (slots.len() - k) as f32, y - 9.0, 22.0, 18.0);
+        let resp = ui.interact(r, Id::new("music_swatch").with(slot), Sense::click());
+        let col = if slot == 3 { st.c.back_color } else { st.c.fore_colors[slot] };
+        let p = ui.painter();
+        p.rect_filled(r, 2.0, c32(col));
+        let edge = if st.picking == Some(slot) || s.hovered(&resp) { ACCENT } else { Color32::WHITE };
+        p.rect_stroke(r, 2.0, Stroke::new(1.5_f32, edge));
+        let tip = if slots.len() == 1 && slot == 2 { if vi { "Màu" } else { "Colour" } } else { tips[slot] };
+        crate::widgets::tip::show(ui, s, &resp, tip);
+        if resp.clicked() {
+            st.picking = if st.picking == Some(slot) { None } else { Some(slot) };
+            st.open = None;
+        }
+    }
+}
+
+/// Colour picker window of the swatch being edited (closes on a click outside it).
+fn picker(ui: &mut Ui, st: &mut State) {
+    let Some(slot) = st.picking else { return };
+    let col = if slot == 3 { &mut st.c.back_color } else { &mut st.c.fore_colors[slot] };
+    let mut c = c32(*col);
+    let at = if slot == 3 { pos2(870.0, 120.0) } else { pos2(470.0, 120.0) };
+    let area = egui::Area::new(Id::new("music_picker")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            egui::widgets::color_picker::color_picker_color32(ui, &mut c, egui::widgets::color_picker::Alpha::Opaque);
+        });
+    });
+    *col = [c.r(), c.g(), c.b()];
+    let on_swatch = ui.ctx().pointer_latest_pos().is_some_and(|p| p.y < 520.0 && p.y > 470.0);
+    if ui.input(|i| i.pointer.primary_clicked()) && !area.response.hovered() && !on_swatch {
+        st.picking = None;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Screen
+// ---------------------------------------------------------------------------------------------
+
 pub fn show(ui: &mut Ui, s: &mut Shared) {
+    let id = Id::new("screen_music");
+    let mut st: State = ui.ctx().data_mut(|d| d.get_temp::<State>(id)).unwrap_or_else(|| {
+        // Screenshots always show the original's defaults.
+        let c = if s.frozen { Choices::default() } else { load() };
+        State { c, saved: c, open: None, picking: None }
+    });
     let _kb = keyboard::show(ui, s);
 
-    // Profile toolbar icons.
-    let spots = [pos2(101.0_f32, 70.0_f32), pos2(151.0_f32, 70.0_f32), pos2(201.0_f32, 70.0_f32)];
+    // Profile toolbar: the chrome's grey panel starts at the list, so the strip above it shows
+    // the plain background again (a zero-alpha tint is the background), with the icons on top.
+    s.tint(&ui.painter().clone(), rect(71.0, 60.0, 219.0, 40.0), 0);
+    let spots = [pos2(101.0, 70.0), pos2(151.0, 70.0), pos2(201.0, 70.0)];
     let sources = [ADD_PNG, DEL_PNG, EDIT_PNG];
     ICONS.with(|cell| {
         let mut icons = cell.borrow_mut();
@@ -146,55 +356,166 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         }
     });
 
-    // Profile list: the chrome's grey panel starts at the list, so the toolbar strip
-    // above it shows the plain background again (a zero-alpha tint is the background).
     let p = ui.painter().clone();
-    s.tint(&p, rect(71.0_f32, 60.0_f32, 219.0_f32, 40.0_f32), 0);
-    // Profile list: one selected row.
-    p.rect_filled(rect(71.0_f32, 100.0_f32, 219.0_f32, 27.0_f32), 0.0_f32, ACCENT);
-    p.circle_filled(pos2(95.0_f32, 114.0_f32), 7.0_f32, Color32::WHITE);
-    gditext::text(&p, pos2(122.0_f32, 114.0_f32), Align2::LEFT_CENTER, if crate::strings::language() == crate::strings::VIETNAMESE { "Cấu hình mặc định" } else { "Default profile" }, theme::semibold(16.0_f32), Color32::WHITE, Backdrop::flat(ACCENT));
+    p.rect_filled(rect(71.0, 100.0, 219.0, 27.0), 0.0, ACCENT);
+    p.circle_filled(pos2(95.0, 114.0), 7.0, Color32::WHITE);
+    gditext::text(&p, pos2(122.0, 114.0), Align2::LEFT_CENTER, if language() == VIETNAMESE { "Cấu hình mặc định" } else { "Default profile" }, theme::semibold(16.0), Color32::WHITE, Backdrop::flat(ACCENT));
 
-    // Bottom panel.
-    s.tint(&p, rect(300.0_f32, 430.0_f32, 890.0_f32, 289.0_f32), PANEL_ALPHA);
-    gditext::text(&p, pos2(353.0_f32, 499.0_f32), Align2::LEFT_CENTER, kb(661), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
-    gditext::text(&p, pos2(753.0_f32, 499.0_f32), Align2::LEFT_CENTER, kb(662), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
+    // Bottom panel: left column visualisation, right column background.
+    s.tint(&p, rect(300.0, 430.0, 890.0, 289.0), PANEL_ALPHA);
+    let label = |p: &egui::Painter, x: f32, y: f32, t: &str| {
+        gditext::text_fit(p, pos2(x, y), Align2::LEFT_CENTER, t, theme::semibold(16.0), 270.0, Color32::WHITE, gditext::panel());
+    };
+    label(&p, 353.0, 499.0, &kb(661));
+    label(&p, 753.0, 499.0, &kb(662));
+    // Colour boxes of the custom modes, on the label row at the right end of each list.
+    match st.c.fore {
+        m::MODE_CUSTOM_GRADIENT => swatches(ui, s, &mut st, 710.0, 499.0, &[0, 1, 2]),
+        m::MODE_CUSTOM_COLOR => swatches(ui, s, &mut st, 710.0, 499.0, &[2]),
+        _ => {}
+    }
+    if matches!(st.c.back, m::MODE_CUSTOM_COLOR | m::MODE_CUSTOM_GRADIENT) {
+        swatches(ui, s, &mut st, 1110.0, 499.0, &[3]);
+    }
+    if st.picking.is_some_and(|k| (k == 3 && !matches!(st.c.back, m::MODE_CUSTOM_COLOR | m::MODE_CUSTOM_GRADIENT)) || (k < 3 && !matches!(st.c.fore, m::MODE_CUSTOM_COLOR | m::MODE_CUSTOM_GRADIENT))) {
+        st.picking = None;
+    }
 
-    let rhythm = vec![kb(688), kb(685), kb(686), kb(687)];
-    let fore_sel = dropdown(ui, rect(350.0_f32, 510.0_f32, 360.0_f32, 30.0_f32), "rhythm", &rhythm);
-    let background = vec![kb(670), kb(671), kb(672), kb(673)];
-    let back_sel = dropdown(ui, rect(750.0_f32, 510.0_f32, 360.0_f32, 30.0_f32), "background", &background);
+    dropdown(ui, s, rect(350.0, 510.0, 360.0, 30.0), 0, &mut st, &FORE_MODES);
+    dropdown(ui, s, rect(750.0, 510.0, 360.0, 30.0), 1, &mut st, &BACK_MODES);
 
-    // Amplitude (value 30) and backlight brightness (100 %).
+    // Amplitude (value 30) and background brightness (100 %) as in the original; speed added
+    // under the amplitude (50 % = the original's fixed speed).
     let p = ui.painter().clone();
-    gditext::text(&p, pos2(353.0_f32, 579.0_f32), Align2::LEFT_CENTER, kb(667), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
-    gditext::text(&p, pos2(753.0_f32, 579.0_f32), Align2::LEFT_CENTER, kb(663), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
+    label(&p, 353.0, 579.0, &kb(667));
+    label(&p, 753.0, 579.0, &kb(663));
+    label(&p, 353.0, 650.0, &kb(666));
+    slider(ui, rect(352.0, 599.0, 355.0, 8.0), "amplitude", &mut st.c.amplitude);
+    slider(ui, rect(752.0, 599.0, 355.0, 8.0), "brightness", &mut st.c.brightness);
+    slider(ui, rect(352.0, 670.0, 355.0, 8.0), "speed", &mut st.c.speed);
+    let value = |x: f32, y: f32, t: String| gditext::text(&p, pos2(x, y), Align2::CENTER_CENTER, t, theme::semibold(16.0), Color32::WHITE, gditext::panel());
+    value(530.0, 618.5, st.c.amplitude_value().to_string());
+    value(929.5, 618.5, format!("{}%", (st.c.brightness * 100.0).round() as i32));
+    value(530.0, 689.5, format!("{}%", (st.c.speed * 100.0).round() as i32));
+    picker(ui, &mut st);
 
-    let amp = slider(ui, rect(352.0_f32, 599.0_f32, 355.0_f32, 8.0_f32), "amplitude", 0.0206_f32);
-    let amp_value = (amp * 1455.0_f32).round() as i32;
-    let bright = slider(ui, rect(752.0_f32, 599.0_f32, 355.0_f32, 8.0_f32), "brightness", 1.0_f32);
-    let p = ui.painter().clone();
-    gditext::text(&p, pos2(530.0_f32, 618.5_f32), Align2::CENTER_CENTER, amp_value.to_string(), theme::semibold(16.0_f32), Color32::WHITE, gditext::panel());
-    gditext::text(&p, 
-        pos2(929.5_f32, 618.5_f32),
-        Align2::CENTER_CENTER,
-        format!("{}%", (bright * 100.0_f32).round() as i32),
-        theme::semibold(16.0_f32),
-        Color32::WHITE,
-        gditext::panel(),
-    );
+    // Keep the choices: written once a change is finished (not on every frame of a drag).
+    if !s.frozen && st.c != st.saved && !ui.input(|i| i.pointer.any_down()) {
+        save(&st.c);
+        st.saved = st.c;
+    }
 
     // Live rhythm lighting: capture + analysis + 0x20 streaming while this screen is visible
-    // (never in screenshot mode). String id -> mode as in `ek375::music::mode_for_string`.
+    // (never in screenshot mode).
     if !s.frozen {
-        let fore_ids = [688u32, 685, 686, 687];
-        let settings = ek375::music::Settings {
-            fore_mode: ek375::music::mode_for_string(fore_ids[fore_sel.min(3)]),
-            back_mode: ek375::music::mode_for_string(670 + back_sel.min(3) as u32),
-            back_brightness: (bright * 100.0_f32).round() as i32,
-            amplitude: amp_value,
-        };
-        if let Some(cols) = super::music_audio::update(ui.ctx(), settings) {
+        if let Some(cols) = super::music_audio::update(ui.ctx(), st.c.settings()) {
             crate::widgets::key_colors::paint_colors(ui, s, &cols);
         }
-    }}
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, st));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_hold_every_mode_once_with_a_name() {
+        for list in [&FORE_MODES[..], &BACK_MODES[..]] {
+            let mut seen = std::collections::HashSet::new();
+            for &mode in list {
+                assert!(mode < m::MODE_COUNT && seen.insert(mode), "mode {mode}");
+                assert!(!mode_name(mode).is_empty(), "mode {mode} has no name");
+            }
+        }
+        // Visualisation: every mode except "none"; background: every mode with a fixed image.
+        assert_eq!(FORE_MODES.len() as u32, m::MODE_COUNT - 1);
+        assert!(!FORE_MODES.contains(&0));
+        assert!(BACK_MODES.iter().all(|&b| b <= m::MODE_CUSTOM_GRADIENT));
+        // The original's entries first, in its order.
+        assert_eq!(FORE_MODES[..4], [18, 15, 16, 17]);
+        assert_eq!(BACK_MODES[..4], [0, 1, 2, 3]);
+    }
+
+    fn frame(ctx: &egui::Context, s: &mut Shared, events: Vec<egui::Event>) {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 720.0))), events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| show(ui, s));
+        });
+    }
+
+    fn click(ctx: &egui::Context, s: &mut Shared, at: egui::Pos2) {
+        let b = |down| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() };
+        frame(ctx, s, vec![egui::Event::PointerMoved(at)]);
+        frame(ctx, s, vec![b(true)]);
+        frame(ctx, s, vec![b(false)]);
+        frame(ctx, s, vec![]);
+    }
+
+    fn state(ctx: &egui::Context) -> State {
+        ctx.data_mut(|d| d.get_temp::<State>(Id::new("screen_music"))).unwrap()
+    }
+
+    #[test]
+    fn list_opens_above_the_box_and_picks_a_mode() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        // Frozen: starts from the defaults and never writes the user's music.json.
+        let mut s = Shared::new(&ctx, true);
+        frame(&ctx, &mut s, vec![]);
+        click(&ctx, &mut s, pos2(500.0, 525.0));
+        assert_eq!(state(&ctx).open.map(|o| o.0), Some(0), "visualisation list open");
+        // 26 px rows in a 400 px list ending at the box top (y 510): row 2 = "Cầu vồng" (15).
+        click(&ctx, &mut s, pos2(500.0, 510.0 - 400.0 + 26.0 + 13.0));
+        let st = state(&ctx);
+        assert_eq!((st.open, st.c.fore), (None, 15));
+        // The background list works the same way, independently.
+        click(&ctx, &mut s, pos2(900.0, 525.0));
+        assert_eq!(state(&ctx).open.map(|o| o.0), Some(1));
+        click(&ctx, &mut s, pos2(900.0, 510.0 - 400.0 + 3.0 * 26.0 + 13.0));
+        assert_eq!(state(&ctx).c.back, 3, "Cam");
+    }
+
+    #[test]
+    fn custom_colour_boxes_open_the_picker() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut s = Shared::new(&ctx, true);
+        frame(&ctx, &mut s, vec![]);
+        let mut st = state(&ctx);
+        st.c.fore = m::MODE_CUSTOM_GRADIENT;
+        ctx.data_mut(|d| d.insert_temp(Id::new("screen_music"), st));
+        frame(&ctx, &mut s, vec![]);
+        // Three boxes right-aligned to x 710 on the label row: the middle one is colour 1.
+        click(&ctx, &mut s, pos2(710.0 - 2.0 * 26.0 + 11.0, 499.0));
+        assert_eq!(state(&ctx).picking, Some(1));
+        // A click elsewhere on the panel closes it.
+        click(&ctx, &mut s, pos2(1000.0, 680.0));
+        assert_eq!(state(&ctx).picking, None);
+    }
+
+    #[test]
+    fn defaults_match_the_original_screen() {
+        let c = Choices::default();
+        assert_eq!((c.fore, c.back, c.amplitude_value(), c.brightness), (18, 0, 30, 1.0));
+        let st = c.settings();
+        assert_eq!(st.speed, m::DEFAULT_SPEED);
+        assert_eq!(st.back_brightness, 100);
+    }
+
+    #[test]
+    fn choices_round_trip_and_bad_values_fall_back() {
+        let c = Choices {
+            fore: m::MODE_CUSTOM_GRADIENT,
+            back: m::MODE_CUSTOM_COLOR,
+            amplitude: 0.25,
+            brightness: 0.5,
+            speed: 0.75,
+            fore_colors: [[1, 2, 3], [0xAB, 0xCD, 0xEF], [255, 0, 16]],
+            back_color: [9, 8, 7],
+        };
+        assert_eq!(Choices::parse(&c.serialize()), c);
+        let bad = Choices::parse("{\"fore\": 0, \"back\": 99, \"speed\": 7, \"fore_colors\": \"zz\"}");
+        assert_eq!(bad, Choices::default());
+    }
+}
