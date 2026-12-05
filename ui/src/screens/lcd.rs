@@ -294,6 +294,44 @@ enum Act {
     Export,
     Upload,
     DeleteCard,
+    /// Edit bar "+": pictures picked from disk become frames after the selected one.
+    AddFrames,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Files the "+" picker returns in tests (no dialog there).
+    static PICK_PROBE: std::cell::RefCell<Vec<std::path::PathBuf>> = std::cell::RefCell::new(Vec::new());
+}
+
+/// Insert the frames of `paths` (any picture or GIF) after frame `at`; returns the status text
+/// and the index of the first inserted frame.
+fn insert_pictures(ctx: &egui::Context, d: &mut Doc, at: usize, paths: &[std::path::PathBuf]) -> (String, Option<usize>) {
+    let (mut pos, mut added, mut first, mut bad) = (at + 1, 0, None, Vec::new());
+    for path in paths {
+        match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| import_bytes(&b)) {
+            Ok((rgba, hi, delays)) => {
+                for ((f, h), ms) in rgba.into_iter().zip(hi).zip(delays) {
+                    if d.rgba.len() >= ek375::lcd::MAX_FRAMES {
+                        break;
+                    }
+                    d.insert(ctx, pos, f, h, ms);
+                    first.get_or_insert(pos);
+                    pos += 1;
+                    added += 1;
+                }
+            }
+            Err(e) => bad.push(format!("{}: {e}", path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
+        }
+    }
+    let mut m = if added > 0 { format!("Đã thêm {added} khung hình") } else { String::new() };
+    if !bad.is_empty() {
+        if !m.is_empty() {
+            m.push_str("; ");
+        }
+        m.push_str(&format!("Lỗi nhập {}", bad.join(", ")));
+    }
+    (m, first)
 }
 
 #[derive(Clone)]
@@ -352,8 +390,6 @@ struct State {
 #[derive(Clone, Copy, PartialEq)]
 enum Edit {
     Text,
-    /// Insert a black frame after the selected one.
-    NewFrame,
     /// Insert a copy of the selected frame after it.
     CopyPrev,
     Undo,
@@ -918,7 +954,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
         let enabled = editable && match i { 3 => can_undo, 5 => can_delete, _ => true };
         if enabled && tip_resp.clicked() {
             match i {
-                0 => edit = Some(Edit::NewFrame),
+                0 => act = Some(Act::AddFrames),
                 1 => edit = Some(Edit::CopyPrev),
                 2 => st.tool = if st.tool == 1 { 0 } else { 1 },
                 3 => edit = Some(Edit::Undo),
@@ -1100,10 +1136,10 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                     }
                 }
             }
-            Edit::NewFrame | Edit::CopyPrev => {
+            Edit::CopyPrev => {
                 if !d.rgba.is_empty() && d.rgba.len() < ek375::lcd::MAX_FRAMES {
                     let delay = d.delays[n];
-                    let (px, hi) = if e == Edit::NewFrame { (black_rgba(160, 96), Some(black_rgba(HW, HH))) } else { (d.rgba[n].clone(), d.hi[n].clone()) };
+                    let (px, hi) = (d.rgba[n].clone(), d.hi[n].clone());
                     d.insert(&ctx, n + 1, px, hi, delay);
                     st.selected = n + 1;
                     st.canvas = Playhead { cur: st.selected, next_at: 0.0 };
@@ -1196,6 +1232,28 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
                     .pick_files();
                 if let Some(paths) = pick {
                     let m = import(&mut st, &paths);
+                    say(&mut st, m);
+                }
+            }
+            Act::AddFrames => {
+                #[cfg(test)]
+                let pick = Some(PICK_PROBE.with(|p| p.borrow().clone()));
+                #[cfg(not(test))]
+                let pick = rfd::FileDialog::new()
+                    .add_filter("Ảnh (GIF, PNG, JPG, BMP, WebP)", &["gif", "png", "jpg", "jpeg", "bmp", "webp", "ico"])
+                    .pick_files();
+                if let Some(paths) = pick.filter(|p| !p.is_empty()) {
+                    let at = st.selected;
+                    let (m, first) = insert_pictures(&ctx, &mut doc.lock().unwrap(), at, &paths);
+                    if let Some(f) = first {
+                        st.selected = f;
+                        st.canvas = Playhead { cur: f, next_at: 0.0 };
+                        st.edit_delay = None;
+                        st.last_pt = None;
+                        if f >= st.base + ITEM_X.len() {
+                            st.base = f + 1 - ITEM_X.len();
+                        }
+                    }
                     say(&mut st, m);
                 }
             }
@@ -1418,6 +1476,10 @@ mod tests {
         click(&ctx, &mut shared, pos2(777.0, 697.5));
         assert_eq!(doc().lock().unwrap().rgba.len(), 2);
         assert_eq!(doc().lock().unwrap().rgba[1], red);
+        // "+" adds the picked picture (a black one here) as a frame after the selected one.
+        let blk = dir.join("c.png");
+        image::RgbImage::new(160, 96).save(&blk).unwrap();
+        PICK_PROBE.with(|p| *p.borrow_mut() = vec![blk]);
         click(&ctx, &mut shared, pos2(747.0, 697.5));
         assert_eq!(doc().lock().unwrap().rgba.len(), 3);
         assert_eq!(&doc().lock().unwrap().rgba[2][(48 * 160 + 80) * 4..(48 * 160 + 80) * 4 + 3], &[0, 0, 0]);
