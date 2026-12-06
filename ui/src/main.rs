@@ -6,6 +6,7 @@
 //! Usage:
 //!   ek375-ui                                   run the app (device service on)
 //!   ek375-ui --no-device                       run without the device service
+//!   ek375-ui --tray                            start hidden in the tray (Windows sign-in entry)
 //!   ek375-ui --screenshot ... --live           screenshot with the live mirror (service off otherwise)
 //!   EK375_DRY_RUN=0|1                          override the dry-run default
 //!   ek375-ui --lang 1033                       start in another language (LCID)
@@ -21,6 +22,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)] // shared API (assets, widgets, theme) is consumed by screens built later
 mod assets;
+mod autostart;
 mod chrome;
 mod gditext;
 #[cfg(test)]
@@ -66,7 +68,7 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, shot: Option<Shot>, live_hz: Option<u32>, no_device: bool) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, shot: Option<Shot>, live_hz: Option<u32>, no_device: bool, start_hidden: bool) -> Self {
         theme::install(&cc.egui_ctx);
         let (started, screen) = match shot.as_ref().map(|s| s.view) {
             Some(View::Screen(sc)) => (true, sc),
@@ -82,6 +84,9 @@ impl App {
         } else {
             None
         };
+        if start_hidden {
+            tray::start_hidden(&cc.egui_ctx);
+        }
         Self { shared: Shared::new(&cc.egui_ctx, shot.is_some()), started, screen, shot, live, _tray: tray }
     }
 
@@ -311,6 +316,7 @@ fn main() -> eframe::Result<()> {
     let mut live_hz: Option<u32> = None;
     let mut no_device = false;
     let mut lang_arg = false;
+    let mut start_hidden = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -329,12 +335,13 @@ fn main() -> eframe::Result<()> {
             }
             "--live" => live_hz = Some(live_hz.unwrap_or(10)),
             "--no-device" => no_device = true,
+            a if a == autostart::TRAY_ARG => start_hidden = true,
             "--live-hz" if i + 1 < args.len() => {
                 live_hz = Some(args[i + 1].parse().unwrap_or(10));
                 i += 1;
             }
             other => {
-                eprintln!("unknown argument {other:?}\nusage: ek375-ui [--lang LCID] [--no-device] [--live-hz N] [--screenshot <screen> <out.png>]");
+                eprintln!("unknown argument {other:?}\nusage: ek375-ui [--lang LCID] [--no-device] [--tray] [--live-hz N] [--screenshot <screen> <out.png>]");
                 std::process::exit(2);
             }
         }
@@ -352,6 +359,12 @@ fn main() -> eframe::Result<()> {
     if shot.is_none() && !single_instance::claim("Phần mềm quản lý bàn phím") {
         return Ok(());
     }
+    // Started at sign-in (or by hand with --tray): no window, only the tray icon.
+    let start_hidden = start_hidden && shot.is_none();
+    // Release builds only, so a dev run from target\debug does not take over the entry.
+    if shot.is_none() && !cfg!(debug_assertions) {
+        autostart::refresh();
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([WIN_W, WIN_H])
         .with_decorations(false)
@@ -360,10 +373,10 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(icon);
     }
     if shot.is_none() {
-        viewport = viewport.with_resizable(false);
+        viewport = viewport.with_resizable(false).with_visible(!start_hidden);
     } else {
         viewport = viewport.with_position([20.0, 20.0]);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("EK375 Pro", options, Box::new(move |cc| Ok(Box::new(App::new(cc, shot, live_hz, no_device)))))
+    eframe::run_native("EK375 Pro", options, Box::new(move |cc| Ok(Box::new(App::new(cc, shot, live_hz, no_device, start_hidden)))))
 }

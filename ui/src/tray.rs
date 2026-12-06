@@ -46,6 +46,19 @@ pub fn hide(ctx: &Context) {
     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
 }
 
+/// Start-up with `--tray` (Windows sign-in): stay hidden behind the tray icon. Without a tray
+/// icon the window is shown, so the app is never left running with nothing to open it.
+pub fn start_hidden(ctx: &Context) {
+    if native::available() {
+        *HIDDEN_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        HIDDEN.store(true, Ordering::Relaxed);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    } else {
+        native::show_window();
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    }
+}
+
 /// Show the window again and bring it to the front.
 pub fn show(ctx: &Context) {
     HIDDEN.store(false, Ordering::Relaxed);

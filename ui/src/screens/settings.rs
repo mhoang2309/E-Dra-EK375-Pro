@@ -305,7 +305,25 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     let times = vec!["1".to_owned(), "2".to_owned(), "3".to_owned(), "4".to_owned(), "5".to_owned()];
     let response = dropdown(ui, rect(80.0_f32, 210.0_f32, 200.0_f32, 30.0_f32), "response", &times);
 
-    checkbox(ui, rect(80.0_f32, 356.0_f32, 18.0_f32, 18.0_f32), "autostart", false);
+    // Start with Windows: the box mirrors the Run entry in the registry (read once, when the
+    // screen is first shown) and writes it on every change. Screenshots keep the reference look.
+    let auto_default = !s.frozen && crate::autostart::enabled();
+    let auto = checkbox(ui, rect(80.0_f32, 356.0_f32, 18.0_f32, 18.0_f32), "autostart", auto_default);
+    if !s.frozen {
+        let applied = ui.data(|d| d.get_temp::<bool>(ui.id().with("autostart_applied")));
+        if applied != Some(auto) {
+            ui.data_mut(|d| d.insert_temp(ui.id().with("autostart_applied"), auto));
+            if applied.is_some() {
+                if let Err(e) = crate::autostart::set(auto) {
+                    eprintln!("[autostart] {e}");
+                    // Show the real state again.
+                    let real = crate::autostart::enabled();
+                    remember(ui, "autostart", real);
+                    ui.data_mut(|d| d.insert_temp(ui.id().with("autostart_applied"), real));
+                }
+            }
+        }
+    }
     let p = ui.painter().clone();
     // Kept inside the left panel (ends at x = 288).
     gditext::text_fit(&p, pos2(109.0_f32, 364.0_f32), Align2::LEFT_CENTER, &kb(401), theme::semibold(16.0_f32), 288.0_f32 - 109.0_f32 - 4.0_f32, Color32::WHITE, gditext::panel());
