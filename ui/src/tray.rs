@@ -8,9 +8,10 @@
 //! an egui viewport command, and quitting from the menu first shows the window so the close
 //! goes through the normal egui path.
 //!
-//! On macOS the app menu's "Quit" (Cmd+Q), the Dock menu's "Quit" and "Exit" in the menu-bar
-//! icon's menu all quit for real, so the Dock icon goes away. Only closing the window (X) hides
-//! it; clicking the Dock icon then shows the window again.
+//! On macOS closing the window (X), the app menu's "Quit" (Cmd+Q) and the Dock menu's "Quit"
+//! only close the app in the Dock: the window is hidden and the Dock icon removed, while the app
+//! keeps running behind its menu-bar icon. Only "Exit" in the menu-bar icon's menu quits.
+//! Opening the window again (menu-bar icon, or launching the app) brings the Dock icon back.
 use eframe::egui::{Context, ViewportCommand};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -48,6 +49,7 @@ pub fn hide(ctx: &Context) {
     *HIDDEN_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     HIDDEN.store(true, Ordering::Relaxed);
     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    native::set_in_dock(false);
 }
 
 /// Start-up with `--tray` (Windows sign-in): stay hidden behind the tray icon. Without a tray
@@ -57,6 +59,7 @@ pub fn start_hidden(ctx: &Context) {
         *HIDDEN_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         HIDDEN.store(true, Ordering::Relaxed);
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        native::set_in_dock(false);
     } else {
         native::show_window();
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -66,6 +69,7 @@ pub fn start_hidden(ctx: &Context) {
 /// Show the window again and bring it to the front.
 pub fn show(ctx: &Context) {
     HIDDEN.store(false, Ordering::Relaxed);
+    native::set_in_dock(true);
     native::show_window();
     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -94,6 +98,7 @@ pub fn on_frame(ctx: &Context) {
     let settled = HIDDEN_AT.lock().unwrap_or_else(|e| e.into_inner()).map_or(true, |t| t.elapsed() > Duration::from_millis(500));
     if hidden() && settled && native::window_visible() == Some(true) {
         HIDDEN.store(false, Ordering::Relaxed);
+        native::set_in_dock(true);
     }
 }
 
@@ -168,6 +173,8 @@ pub fn labels() -> (&'static str, &'static str) {
 
 #[cfg(windows)]
 mod native {
+    /// The taskbar entry follows the window on Windows; nothing to do.
+    pub fn set_in_dock(_: bool) {}
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -271,8 +278,35 @@ mod native {
         Bool::YES
     }
 
-    /// Install the reopen handler on the app delegate (winit's) at run time. Quit is left alone:
-    /// NSApplication terminates (Cmd+Q, the Dock's Quit, the app menu), so the Dock icon goes away.
+    /// `applicationShouldTerminate:` — Dock "Quit", app-menu Quit, Cmd+Q: close the app in the
+    /// Dock only (hide the window, drop the Dock icon), unless "Exit" was picked in the menu-bar
+    /// icon's menu.
+    extern "C" fn should_terminate(_this: *mut AnyObject, _sel: Sel, _app: *mut AnyObject) -> usize {
+        const NS_TERMINATE_CANCEL: usize = 0;
+        const NS_TERMINATE_NOW: usize = 1;
+        if super::quitting() || !available() {
+            return NS_TERMINATE_NOW;
+        }
+        if let Some(ctx) = CTX.get() {
+            super::hide(ctx);
+            ctx.request_repaint();
+        }
+        NS_TERMINATE_CANCEL
+    }
+
+    /// Show (regular app) or remove (accessory: menu-bar icon only) the Dock icon.
+    pub fn set_in_dock(on: bool) {
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if !app.is_null() {
+                // NSApplicationActivationPolicyRegular = 0, Accessory = 1.
+                let policy: isize = if on { 0 } else { 1 };
+                let _: bool = msg_send![&*app, setActivationPolicy: policy];
+            }
+        }
+    }
+
+    /// Install the reopen and terminate handlers on the app delegate (winit's) at run time.
     pub fn install_reopen(ctx: eframe::egui::Context) {
         let _ = CTX.set(ctx);
         unsafe {
@@ -288,6 +322,8 @@ mod native {
             let cls = objc2::ffi::object_getClass(delegate) as *mut AnyClass;
             let reopen: unsafe extern "C-unwind" fn() = std::mem::transmute(should_reopen as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool);
             objc2::ffi::class_replaceMethod(cls, sel!(applicationShouldHandleReopen:hasVisibleWindows:), reopen, c"B@:@B".as_ptr());
+            let term: unsafe extern "C-unwind" fn() = std::mem::transmute(should_terminate as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize);
+            objc2::ffi::class_replaceMethod(cls, sel!(applicationShouldTerminate:), term, c"Q@:@".as_ptr());
         }
     }
 
@@ -316,4 +352,5 @@ mod native {
         None
     }
     pub fn show_window() {}
+    pub fn set_in_dock(_: bool) {}
 }
