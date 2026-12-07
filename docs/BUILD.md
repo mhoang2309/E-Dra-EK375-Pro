@@ -12,15 +12,10 @@ Tài liệu này đi từ máy trắng đến file `EK375-<phiên bản>-win64.z
 | Windows 10/11 x64 | — |
 | Rust (toolchain MSVC, stable ≥ 1.75) | Cài từ <https://rustup.rs>, rồi `rustup default stable`. Kiểm tra: `cargo --version` |
 | Visual Studio Build Tools, thành phần **Desktop development with C++** | rustup nhắc cài khi thiếu. Cần `link.exe` và `rc.exe` (Windows SDK) để nhúng icon vào exe |
-| Thư mục app gốc `E-Dra EK375Pro Driver\` ở gốc repo | Chép nguyên thư mục cài đặt của E-Dra vào, giữ đúng tên. Phải có `E-Dra EK375Pro Driver\skins\theme1\keyboard\img_keyboard_k870T.png` |
 | Python 3.10+ (không bắt buộc) | Chỉ để so pixel bằng `ui\tools\diff.py` |
 
-Ảnh, font và icon của giao diện được **nhúng vào exe lúc build** từ thư mục app gốc. Vì vậy
-exe sau khi build chạy một mình được, không cần thư mục đó nữa.
-
-> **Bản quyền:** các file trong `E-Dra EK375Pro Driver\` là tài sản của E-Dra. Không commit
-> thư mục này (đã có trong `.gitignore`) và không phát hành công khai gói zip có nhúng các file đó.
-> Gói zip chỉ dùng trong nội bộ / cho máy của bạn.
+Font (Open Sans, `ui\assets\fonts\`) được nhúng vào exe; ảnh và icon giao diện được vẽ bằng
+code (`ui\src\res.rs`). Không cần thư mục app gốc của E-Dra, exe chạy một mình.
 
 Lần build đầu tải và biên dịch các thư viện nên mất vài phút. Các lần sau chỉ vài giây.
 
@@ -34,7 +29,7 @@ powershell -ExecutionPolicy Bypass -File tools\build-app.ps1
 
 Script làm theo thứ tự:
 
-1. **Prerequisites:** kiểm tra có `cargo`, có thư mục app gốc, đọc phiên bản từ `Cargo.toml` ở gốc dự án.
+1. **Prerequisites:** kiểm tra có `cargo`, đọc phiên bản từ `Cargo.toml` ở gốc dự án.
 2. **Tests:** chạy test thư viện + CLI (gốc repo), rồi test giao diện (`ui\`). Không cần bàn phím.
 3. **Release build:** `cargo build --release` trong `ui\` ra `ui\target\release\ek375-ui.exe`.
 4. **Packaging:** xoá rồi tạo lại `dist\EK375\`, chép exe thành `EK375.exe`, tạo `README.txt`
@@ -105,7 +100,7 @@ chương trình không tranh nhau bàn phím.
 2. Cập nhật `tools\README.vi.txt` nếu hành vi cho người dùng thay đổi.
 3. Chạy `tools\build-app.ps1` (có test).
 4. Kiểm tra gói theo mục 4.
-5. Commit thay đổi mã nguồn. **Không** commit `dist\` hay thư mục app gốc.
+5. Commit thay đổi mã nguồn. **Không** commit `dist\`.
 
 ---
 
@@ -137,7 +132,6 @@ chỉ khác tên.
 |---|---|
 | `EK375.exe is still running from the folder this script replaces: PID ...: ...\dist\EK375\EK375.exe` | App đang mở từ chính thư mục `dist\EK375` (hoặc thư mục cài đặt khi dùng `-Install`/`-Uninstall`), nên Windows khoá file và script không xoá được. Đóng cửa sổ app (nút X), hoặc `Stop-Process -Id <PID>`, hoặc chạy lại với `-CloseRunning`. Bản chạy ở nơi khác (ví dụ zip đã giải nén ra Desktop) không chặn build |
 | `cargo not found` | Chưa cài Rust, hoặc chưa mở PowerShell mới sau khi cài |
-| `Vendor folder missing or incomplete` | Thiếu thư mục `E-Dra EK375Pro Driver\` ở gốc repo, hoặc sai tên |
 | `cargo test ... failed` | Một test bị hỏng: đọc dòng `FAILED` / `panicked` phía trên. Có thể build tạm bằng `-SkipTests`, nhưng không nên phát hành bản đó |
 | `link.exe not found` / lỗi `rc.exe` | Thiếu Visual Studio Build Tools (Desktop development with C++) hoặc Windows SDK |
 | `Compress-Archive` báo file đang dùng | Thường do Explorer hoặc phần mềm diệt virus đang mở zip cũ. Đóng chúng rồi chạy lại |

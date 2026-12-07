@@ -27,9 +27,9 @@ pub fn regular(size: f32) -> FontId {
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let faces: [(&str, &'static [u8]); 3] = [
-        ("opensans-regular", include_bytes!("../../E-Dra EK375Pro Driver/font/OpenSans-Regular.ttf")),
-        ("opensans-semibold", include_bytes!("../../E-Dra EK375Pro Driver/font/OpenSans-Semibold.ttf")),
-        ("opensans-extrabold", include_bytes!("../../E-Dra EK375Pro Driver/font/OpenSans-ExtraBold.ttf")),
+        ("opensans-regular", crate::res::font("regular")),
+        ("opensans-semibold", crate::res::font("semibold")),
+        ("opensans-extrabold", crate::res::font("extrabold")),
     ];
     for (name, bytes) in faces {
         fonts.font_data.insert(name.into(), FontData::from_static(bytes));

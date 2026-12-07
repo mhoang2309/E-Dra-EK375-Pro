@@ -91,12 +91,12 @@ fn open() -> Result<Capture, &'static str> {
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => {
             let push = push;
-            device.build_input_stream(&config.into(), move |d: &[f32], _: &_| push(&mut d.iter().copied()), err, None)
+            device.build_input_stream(config.into(), move |d: &[f32], _: &_| push(&mut d.iter().copied()), err, None)
         }
         cpal::SampleFormat::I16 => {
             let push = push;
             device.build_input_stream(
-                &config.into(),
+                config.into(),
                 move |d: &[i16], _: &_| push(&mut d.iter().map(|&v| v as f32 / 32768.0)),
                 err,
                 None,
@@ -134,7 +134,7 @@ fn run(shared: Arc<Mutex<Shared>>, ctx: eframe::egui::Context) {
         if capture.is_none() && retry.elapsed() > Duration::from_secs(2) {
             match open() {
                 Ok(c) => {
-                    eprintln!("[music] WASAPI loopback capture started");
+                    eprintln!("[music] system audio (loopback) capture started");
                     capture = Some(c);
                 }
                 Err(e) => {

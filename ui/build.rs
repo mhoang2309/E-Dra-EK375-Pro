@@ -25,6 +25,45 @@ fn package_version(manifest: &str) -> Option<String> {
     None
 }
 
+/// Optional vendor skin: when the original E-Dra driver folder (`E-Dra EK375Pro Driver/`) sits at
+/// the repo root, its skin PNGs, fonts and boot GIF are embedded and used instead of the built-in
+/// drawn ones (`src/res.rs`). Writes `$OUT_DIR/vendor.rs` with `fn vendor(path) -> Option<&[u8]>`
+/// (paths relative to `skins/theme1/`, or `font/...` / `led/...`). Without the folder the
+/// function always returns `None`.
+fn vendor_assets() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../E-Dra EK375Pro Driver");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let mut arms = String::new();
+    let mut add = |key: String, file: &Path| {
+        arms.push_str(&format!("        {key:?} => Some(include_bytes!({:?})),\n", file.display().to_string()));
+    };
+    let mut walk = vec![root.join("skins/theme1")];
+    while let Some(dir) = walk.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                walk.push(path);
+            } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")) {
+                let rel = path.strip_prefix(root.join("skins/theme1")).unwrap().to_string_lossy().replace('\\', "/");
+                add(rel, &path);
+            }
+        }
+    }
+    for f in ["font/OpenSans-Regular.ttf", "font/OpenSans-Semibold.ttf", "font/OpenSans-ExtraBold.ttf", "led/0.gif"] {
+        let path = root.join(f);
+        if path.is_file() {
+            add(f.to_owned(), &path);
+        }
+    }
+    if !arms.is_empty() {
+        println!("cargo:warning=using the vendor skin from {}", root.display());
+    }
+    let code = format!("#[allow(dead_code)]\npub fn vendor(path: &str) -> Option<&'static [u8]> {{\n    match path {{\n{arms}        _ => None,\n    }}\n}}\n");
+    let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("vendor.rs");
+    std::fs::write(out, code).expect("write vendor.rs");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=build.rs");
@@ -38,6 +77,8 @@ fn main() {
         panic!("version mismatch: Cargo.toml says {version}, ui/Cargo.toml says {own}; set ui/Cargo.toml to {version}");
     }
     println!("cargo:rustc-env=EK375_VERSION={version}");
+
+    vendor_assets();
 
     if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;

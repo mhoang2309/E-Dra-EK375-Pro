@@ -116,8 +116,13 @@ mod imp {
         painter.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE).size()
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_into(_rgba: &mut [u8], _w: usize, _h: usize, _s: &str, _f: &FontId, _c: Color32, _x: f32, _y: f32) -> bool {
-        false
+    pub fn draw_into(rgba: &mut [u8], w: usize, h: usize, s: &str, f: &FontId, c: Color32, x: f32, y: f32) -> bool {
+        let face = match &f.family {
+            FontFamily::Name(n) if n.contains("extra") => crate::res::font("extrabold"),
+            FontFamily::Name(n) if n.contains("semi") => crate::res::font("semibold"),
+            _ => crate::res::font("regular"),
+        };
+        crate::res::draw_text_rgba(rgba, w, h, s, face, f.size, [c.r(), c.g(), c.b()], x, y)
     }
 }
 
@@ -208,9 +213,9 @@ mod imp {
         let mut coll: H = std::ptr::null_mut();
         GdipNewPrivateFontCollection(&mut coll);
         let files: [&'static [u8]; 3] = [
-            include_bytes!("../../E-Dra EK375Pro Driver/font/OpenSans-Regular.ttf"),
-            include_bytes!("../../E-Dra EK375Pro Driver/font/OpenSans-Semibold.ttf"),
-            include_bytes!("../../E-Dra EK375Pro Driver/font/OpenSans-ExtraBold.ttf"),
+            crate::res::font("regular"),
+            crate::res::font("semibold"),
+            crate::res::font("extrabold"),
         ];
         for f in files {
             GdipPrivateAddMemoryFont(coll, f.as_ptr() as *const c_void, f.len() as i32);

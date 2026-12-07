@@ -23,10 +23,12 @@ macro và đồng bộ giờ.
 ### Chung
 - **Rust** 1.75 trở lên (cài qua [rustup](https://rustup.rs)).
 - **Python 3.10+**: chỉ cần khi chạy công cụ so pixel (`ui/tools/diff.py`).
-- **Thư mục `E-Dra EK375Pro Driver/`** nằm ở gốc repo. Đây là bộ cài app gốc của E-Dra.
-  Khi build, `ek375-ui` nhúng ảnh, icon, font và ảnh GIF từ thư mục `skins/`, `font/`, `led/`
-  của nó. Thiếu thư mục này thì UI không build được.
-  Các file này là tài sản của E-Dra: **không commit hay phát hành chúng** cùng mã nguồn.
+- Không bắt buộc có file nào của app gốc E-Dra. Font Open Sans (giấy phép SIL OFL) nằm sẵn trong
+  `ui/assets/fonts/`; mọi ảnh giao diện (nền, bàn phím, icon, nút) được vẽ bằng code trong
+  `ui/src/res.rs`.
+- **Tuỳ chọn:** nếu chép thư mục `E-Dra EK375Pro Driver/` (bộ cài app gốc) vào gốc repo, khi build
+  `ek375-ui` sẽ tự nhúng skin, font và GIF gốc từ đó, giao diện giống hệt app gốc. Không commit
+  thư mục này (đã có trong `.gitignore`).
 
 ### Windows (nền tảng chính)
 - Windows 10/11 x64.
@@ -44,9 +46,6 @@ Xem [mục 6 — Kế hoạch macOS](#6-kế-hoạch-build-và-chạy-trên-maco
 ```powershell
 git clone https://github.com/mhoang2309/E-Dra-EK375-Pro
 cd E-Dra-EK375-Pro
-# Chép thư mục cài đặt gốc vào gốc repo, giữ đúng tên:
-#   E-Dra-EK375-Pro\E-Dra EK375Pro Driver\DeviceDriver.exe
-#   E-Dra-EK375-Pro\E-Dra EK375Pro Driver\skins\theme1\...
 rustup default stable
 ```
 
@@ -87,7 +86,7 @@ powershell -ExecutionPolicy Bypass -File tools\build-app.ps1 -Install     # cài
 powershell -ExecutionPolicy Bypass -File tools\build-app.ps1 -Uninstall   # gỡ bản đã cài và lối tắt
 powershell -ExecutionPolicy Bypass -File tools\build-app.ps1 -CloseRunning # tự đóng EK375.exe đang chạy từ dist\EK375
 ```
-Script kiểm tra `cargo` và thư mục `E-Dra EK375Pro Driver/`, chạy test của thư viện và `ui/`,
+Script kiểm tra `cargo`, chạy test của thư viện và `ui/`,
 build `ui` ở chế độ release, rồi tạo:
 - `dist\EK375\EK375.exe`: file chạy, đã đổi tên và nhúng icon cùng thông tin phiên bản (lấy từ `Cargo.toml` ở gốc dự án).
 - `dist\EK375\README.txt`: hướng dẫn chạy và cách bật gửi lệnh thật (tiếng Việt, nguồn `tools\README.vi.txt`).
@@ -99,6 +98,19 @@ Icon lấy từ `ui/assets/app.ico`, được nhúng bằng `ui/build.rs` (crate
 đi kèm Visual Studio Build Tools).
 
 ---
+
+
+### Đóng gói app macOS
+
+```bash
+tools/build-app-mac.sh               # test + build + đóng gói
+tools/build-app-mac.sh --skip-tests  # bỏ qua test
+tools/build-app-mac.sh --install     # đóng gói rồi chép vào /Applications
+```
+Kết quả: `dist/EK375.app` (mở từ Finder/Launchpad như app bình thường, không hiện Terminal) và
+`dist/EK375-<phiên bản>-macos-<arm64|x86_64>.zip`. App được ký ad-hoc; khi mở bản tải từ máy
+khác lần đầu, bấm chuột phải → **Open**. Đèn theo nhạc cần cấp quyền ghi âm thanh hệ thống khi
+macOS hỏi.
 
 ## 4. Chạy
 
@@ -163,7 +175,12 @@ python -I tools\diff.py 04 --region panel --tol 8             # chỉ so một v
 `ui/target/diff/<màn>.heat.png`. Vùng có sẵn: `rail`, `title`, `chrome`, `panel`, `kbd`.
 Muốn so một vùng tuỳ ý thì dùng `name=x,y,w,h`.
 
-Kết quả hiện tại (toàn màn, sai số 8):
+> Từ khi bỏ tài nguyên của app gốc, skin được vẽ lại bằng code nên **không còn khớp pixel**
+> với ảnh chuẩn: bố cục, chữ, màu nền và các điều khiển giữ nguyên vị trí, nhưng hình nền lục
+> giác, ảnh bàn phím, logo và icon là bản vẽ mới. `diff.py` giờ chỉ dùng để kiểm tra bố cục.
+> Bảng dưới là kết quả cũ, khi còn nhúng skin gốc.
+
+Kết quả khi còn dùng skin gốc (toàn màn, sai số 8):
 
 | 00 | 02 | 03 | 04 | 05 | 06 | 07 | 08 | 09 |
 |---|---|---|---|---|---|---|---|---|
@@ -191,7 +208,8 @@ vẽ chữ. Nhờ vậy chữ trùng với bản gốc tới từng pixel.
 | `hidapi` | ✅ | Backend IOKit `IOHIDManager`, có sẵn trong crate |
 | `ek375-cli` | ⚠️ Cần sửa | Chọn interface theo `interface_number`. Trên macOS số này có thể là `-1`, nên phải chọn theo `usage_page` |
 | `ek375-ui` (eframe + glow) | ✅ build được | eframe hỗ trợ macOS qua OpenGL/Metal |
-| Vẽ chữ `gditext.rs` | ❌ Chỉ có trên Windows | Đã có nhánh dự phòng vẽ bằng egui, nhưng mức khớp pixel sẽ thấp hơn |
+| Vẽ chữ `gditext.rs` | ✅ | GDI+ chỉ trên Windows; macOS vẽ bằng egui với Open Sans đi kèm. Chèn chữ vào ảnh TFT dùng `ab_glyph` |
+| Đèn theo nhạc (thu âm thanh hệ thống) | ✅ macOS ≥ 14.6 | cpal 0.18 dùng Core Audio process tap; lần đầu macOS hỏi quyền ghi âm thanh hệ thống |
 | Công cụ so pixel | ⚠️ | Ảnh chuẩn chụp trên Windows; trên macOS chỉ so được bố cục |
 | Màn hình Retina | ⚠️ | Hiện ép 1 point = 1 pixel; cần xử lý hệ số 2× |
 
@@ -200,8 +218,7 @@ vẽ chữ. Nhờ vậy chữ trùng với bản gốc tới từng pixel.
 **Giai đoạn 1 — Build được (khoảng 0,5 ngày)**
 1. Cài Xcode Command Line Tools (`xcode-select --install`) và Rust qua rustup.
 2. Đưa `gditext.rs` sau `#[cfg(windows)]`. Đảm bảo nhánh dự phòng dùng font Open Sans nhúng sẵn.
-3. Kiểm tra mọi đường dẫn `include_bytes!` có dấu cách ("E-Dra EK375Pro Driver") vẫn build được.
-   Có thể đổi sang một thư mục `ui/assets/vendor/` do script `tools/import_assets` sinh ra.
+3. ✅ Đã xong: UI không còn `include_bytes!` vào thư mục app gốc (xem `ui/src/res.rs`).
 4. `cargo build` ở gốc repo và trong `ui/`, chạy `cargo test`.
 5. Thêm CI GitHub Actions chạy trên `macos-14` (arm64) và `macos-13` (x86_64).
 
@@ -257,9 +274,7 @@ cd ui && cargo run --release
   Chỉ bật "Gửi lệnh thật" khi đang theo dõi bàn phím, và chuẩn bị sẵn app chính hãng để khôi phục.
   Đèn, màu từng phím, ảnh TFT và đồng bộ giờ đã chạy trên bàn phím thật.
 - **Firmware:** không có và không nên thêm chức năng nạp firmware khi chưa hiểu rõ giao thức.
-- **Tài sản của E-Dra:** ảnh, icon, font, ảnh GIF trong `E-Dra EK375Pro Driver/` được nhúng vào
-  bản build `ek375-ui`. Chỉ dùng cá nhân; muốn phát hành công khai phải thay bằng tài sản tự làm.
-  Dòng copyright trên màn khởi động cũng cần đổi.
+- **Tài sản của E-Dra:** bản build `ek375-ui` không còn nhúng ảnh, icon, font hay GIF của E-Dra.
 
 ## 8. Cấu trúc thư mục
 
@@ -276,9 +291,11 @@ E-Dra-EK375-Pro/
 ├─ ui/                     ek375-ui (eframe/egui), workspace riêng
 │  ├─ src/chrome.rs        khung cửa sổ, cột icon, tiêu đề
 │  ├─ src/gditext.rs       vẽ chữ GDI+ ClearType (chỉ Windows)
+│  ├─ src/res.rs           font + skin vẽ bằng code (không dùng file của app gốc)
 │  ├─ src/screens/*.rs     9 màn hình
 │  ├─ src/widgets/*.rs     bàn phím, bánh xe màu, thanh trượt, GIF...
 │  ├─ assets/lang/*.json   chuỗi tiếng Việt và tiếng Anh
+│  ├─ assets/fonts/        Open Sans (SIL OFL)
 │  └─ tools/diff.py        so pixel với ảnh chuẩn
 ├─ docs/                   SPEC.md, UI.md, BUILD.md, ref-screens/
 ├─ tools/                  build-app.ps1 (build và đóng gói)
@@ -289,6 +306,5 @@ E-Dra-EK375-Pro/
 
 Mã nguồn của dự án được phát hành theo **giấy phép MIT**, xem [LICENSE](LICENSE).
 
-Giấy phép này chỉ áp dụng cho mã nguồn và tài liệu trong repo. Tên, logo, ảnh, icon, font và
-ảnh GIF của E-Dra (thư mục `E-Dra EK375Pro Driver/`, được nhúng vào bản build `ek375-ui`) là tài sản
-của E-Dra, không thuộc giấy phép MIT và không được phát hành cùng dự án.
+Font Open Sans trong `ui/assets/fonts/` theo giấy phép SIL Open Font License (`OFL.txt` cùng thư
+mục). Tên và logo của E-Dra là tài sản của E-Dra; bản build không nhúng tài nguyên nào của app gốc.

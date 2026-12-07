@@ -8,7 +8,7 @@ use image::RgbaImage;
 /// `include_bytes!` of a theme1 skin file (path relative to this directory's depth).
 macro_rules! skin {
     ($p:literal) => {
-        include_bytes!(concat!("../../../E-Dra EK375Pro Driver/skins/theme1/", $p))
+        $crate::res::skin($p)
     };
 }
 pub(crate) use skin;

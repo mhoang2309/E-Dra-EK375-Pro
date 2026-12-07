@@ -19,7 +19,10 @@ const BTN: Color32 = Color32::from_rgb(0x47, 0x45, 0x3F);
 /// On: 09 scores 99.064% vs 99.044% plain (kbd region 97.35% vs 97.26%).
 const LEGEND_OVERLAY: bool = true;
 
-const KEYBOARD_PNG: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/skins/theme1/keyboard/img_keyboard_k870T.png");
+#[allow(non_snake_case)]
+fn KEYBOARD_PNG() -> &'static [u8] {
+    crate::res::skin("keyboard/img_keyboard_k870T.png")
+}
 
 /// Per-key legend colour: (x, y, w, h) of the key in keyboard-image coordinates
 /// (from `KeyboardLayout.xml`) and the legend colour of that key.
@@ -166,7 +169,7 @@ fn legend_texture(ui: &Ui, s: &Shared) -> TextureHandle {
     KB_LEGEND.with(|cell| {
         cell.borrow_mut()
             .get_or_insert_with(|| {
-                let mut img = image::load_from_memory(KEYBOARD_PNG).expect("embedded keyboard png").to_rgba8();
+                let mut img = image::load_from_memory(KEYBOARD_PNG()).expect("embedded keyboard png").to_rgba8();
                 for &(x, y, w, h, col) in KEY_LEGENDS {
                     recolour(&mut img, x, y, w, h, col);
                 }

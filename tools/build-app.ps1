@@ -21,7 +21,6 @@ $ErrorActionPreference = 'Stop'
 
 $root       = Split-Path -Parent $PSScriptRoot
 $uiManifest = Join-Path $root 'ui\Cargo.toml'
-$vendorDir  = Join-Path $root 'E-Dra EK375Pro Driver'
 $dist       = Join-Path $root 'dist'
 $appDir     = Join-Path $dist 'EK375'
 $exeName    = 'EK375.exe'
@@ -90,10 +89,6 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw 'cargo not found. Install Rust (MSVC toolchain) from https://rustup.rs and open a new shell.'
 }
 Write-Host "cargo: $((Get-Command cargo).Source)"
-if (-not (Test-Path (Join-Path $vendorDir 'skins\theme1\keyboard\img_keyboard_k870T.png'))) {
-    throw "Vendor folder missing or incomplete: '$vendorDir'. Copy the E-Dra driver folder into the repo root (see README.md section 2)."
-}
-Write-Host "vendor folder: $vendorDir"
 if (-not (Test-Path $uiManifest)) { throw "ui\Cargo.toml not found under $root" }
 
 # The project version is set once, in the root Cargo.toml (ui\build.rs checks ui\Cargo.toml).

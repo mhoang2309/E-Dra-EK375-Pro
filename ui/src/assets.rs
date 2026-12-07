@@ -1,4 +1,4 @@
-//! Original E-Dra skin assets (embedded from `skins/theme1`) as GPU textures.
+//! Skin images (drawn by `crate::res`) as GPU textures.
 //!
 //! The GL backend blends in linear colour space whereas the original (GDI+)
 //! blends in gamma space, so any semi-transparent pixel drawn by the GPU comes
@@ -12,7 +12,7 @@ use image::RgbaImage;
 
 macro_rules! png {
     ($p:literal) => {
-        include_bytes!(concat!("../../E-Dra EK375Pro Driver/skins/theme1/", $p))
+        crate::res::skin($p)
     };
 }
 

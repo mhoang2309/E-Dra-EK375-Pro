@@ -22,6 +22,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)] // shared API (assets, widgets, theme) is consumed by screens built later
 mod assets;
+mod res;
 mod autostart;
 mod chrome;
 mod gditext;

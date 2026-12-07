@@ -22,9 +22,18 @@ const TXT_ON: Color32 = Color32::from_rgb(0x80, 0x80, 0x80);
 const TXT_OFF: Color32 = Color32::from_rgb(0x80, 0x80, 0x80);
 const TXT_BTN: Color32 = Color32::from_rgb(0x80, 0x80, 0x80);
 
-const DEL_PNG: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/skins/theme1/btn_record_del.png");
-const UP_PNG: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/skins/theme1/btn_record_up.png");
-const DOWN_PNG: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/skins/theme1/btn_record_down.png");
+#[allow(non_snake_case)]
+fn DEL_PNG() -> &'static [u8] {
+    crate::res::skin("btn_record_del.png")
+}
+#[allow(non_snake_case)]
+fn UP_PNG() -> &'static [u8] {
+    crate::res::skin("btn_record_up.png")
+}
+#[allow(non_snake_case)]
+fn DOWN_PNG() -> &'static [u8] {
+    crate::res::skin("btn_record_down.png")
+}
 
 thread_local! {
     /// Record-list icons (delete, up, down), baked once on first use.
@@ -478,7 +487,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
 
     // Record-list icons (delete, up, down).
     let spots = [pos2(1048.0_f32, 120.0_f32), pos2(1079.0_f32, 120.0_f32), pos2(1109.0_f32, 120.0_f32)];
-    let sources = [DEL_PNG, UP_PNG, DOWN_PNG];
+    let sources = [DEL_PNG(), UP_PNG(), DOWN_PNG()];
     let mut icon_click = None;
     ICONS.with(|cell| {
         let mut icons = cell.borrow_mut();

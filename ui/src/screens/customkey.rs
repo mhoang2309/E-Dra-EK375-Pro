@@ -258,25 +258,25 @@ const KEY_EDGE: Color32 = Color32::from_rgb(0xB4, 0xB4, 0xB4);
 const KEY_CORNER: Color32 = Color32::from_rgb(0x97, 0x97, 0x97);
 
 /// Function icon row: 18 buttons of 38x31 (fill) at x = 349 + 44 i, y = 431.
-const ICONS: [(&str, &[u8]); 18] = [
-    ("pc", skin::skin!("icon/icon_pc.png")),
-    ("cal", skin::skin!("icon/icon_cal.png")),
-    ("email", skin::skin!("icon/icon_email.png")),
-    ("music", skin::skin!("icon/icon_music.png")),
-    ("playpause", skin::skin!("icon/icon_playpause.png")),
-    ("stop", skin::skin!("icon/icon_stop.png")),
-    ("pre", skin::skin!("icon/icon_pre.png")),
-    ("next", skin::skin!("icon/icon_next.png")),
-    ("vol_up", skin::skin!("icon/icon_vol_up.png")),
-    ("vol_down", skin::skin!("icon/icon_vol_down.png")),
-    ("vol_mute", skin::skin!("icon/icon_vol_mute.png")),
-    ("home", skin::skin!("icon/icon_home.png")),
-    ("refresh", skin::skin!("icon/icon_web_refresh.png")),
-    ("stop2", skin::skin!("icon/icon_web_stop.png")),
-    ("back", skin::skin!("icon/icon_web_backward.png")),
-    ("fwd", skin::skin!("icon/icon_web_foreward.png")),
-    ("fav", skin::skin!("icon/icon_favorites.png")),
-    ("search", skin::skin!("icon/icon_web_search.png")),
+const ICONS: [(&str, &str); 18] = [
+    ("pc", "icon/icon_pc.png"),
+    ("cal", "icon/icon_cal.png"),
+    ("email", "icon/icon_email.png"),
+    ("music", "icon/icon_music.png"),
+    ("playpause", "icon/icon_playpause.png"),
+    ("stop", "icon/icon_stop.png"),
+    ("pre", "icon/icon_pre.png"),
+    ("next", "icon/icon_next.png"),
+    ("vol_up", "icon/icon_vol_up.png"),
+    ("vol_down", "icon/icon_vol_down.png"),
+    ("vol_mute", "icon/icon_vol_mute.png"),
+    ("home", "icon/icon_home.png"),
+    ("refresh", "icon/icon_web_refresh.png"),
+    ("stop2", "icon/icon_web_stop.png"),
+    ("back", "icon/icon_web_backward.png"),
+    ("fwd", "icon/icon_web_foreward.png"),
+    ("fav", "icon/icon_favorites.png"),
+    ("search", "icon/icon_web_search.png"),
 ];
 
 /// (label, fill x, fill y, fill w, fill h) of every key of the picker (fill excludes the 1px edge).
@@ -400,7 +400,8 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     }
 
     // Function icon row.
-    for (i, (name, bytes)) in ICONS.iter().enumerate() {
+    for (i, (name, path)) in ICONS.iter().enumerate() {
+        let bytes = crate::res::skin(path);
         let fill = Rect::from_min_size(pos2(349.0 + 44.0 * i as f32, 431.0), vec2(38.0, 31.0));
         let outer = fill.expand(1.0);
         let resp = ui.interact(outer, id.with(("fn", i)), Sense::click());

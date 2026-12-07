@@ -13,13 +13,12 @@ use eframe::egui::{
     TextureOptions, Ui,
 };
 
-static GIF: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/led/0.gif");
 const FRAME_COUNT: usize = 96;
 const STRIP_FRAMES: usize = 3;
 
 macro_rules! skin {
     ($p:literal) => {
-        include_bytes!(concat!("../../../E-Dra EK375Pro Driver/skins/theme1/", $p))
+        $crate::res::skin($p)
     };
 }
 
@@ -474,13 +473,24 @@ fn load_tex(ctx: &egui::Context, frozen: bool) -> Tex {
     }
     let mut rest: Vec<Arc<Mutex<Doc>>> = saved.drain(1.min(saved.len())..).map(|(r, h, d)| Arc::new(Mutex::new(Doc::from_frames(ctx, r, h, d)))).collect();
     let (rgba, hi, delays) = saved.pop().unwrap_or_else(|| {
-        let gif = lcd_gif::decode(GIF, usize::MAX);
+        let gif = lcd_gif::decode(crate::res::led_gif(), usize::MAX);
         if let Some(g) = gif.filter(|g| !g.frames.is_empty() && g.w == 160 && g.h == 96) {
             (g.frames.iter().map(|f| f.rgba.clone()).collect(), Vec::new(), g.frames.iter().map(|f| f.delay_ms).collect())
         } else {
-            // Fallback: generated dark purple frames.
-            let f = |i: usize| -> Vec<u8> { (0..160 * 96).flat_map(|p| [(0x50 + (p % 160 + i * 13) % 40) as u8, 0x10, 0x40, 255]).collect() };
-            ((0..STRIP_FRAMES).map(f).collect(), Vec::new(), vec![40; STRIP_FRAMES])
+            // No bundled animation: a built-in one (a rainbow sweep behind the model name).
+            const N: usize = 24;
+            let f = |i: usize| -> Vec<u8> {
+                let mut px: Vec<u8> = (0..160 * 96)
+                    .flat_map(|p| {
+                        let (x, y) = ((p % 160) as f32, (p / 160) as f32);
+                        let [r, g, b] = hsv_to_rgb((x + y * 0.5) / 220.0 + i as f32 / N as f32, 0.85, 0.55);
+                        [r, g, b, 255]
+                    })
+                    .collect();
+                crate::res::draw_text_rgba(&mut px, 160, 96, "EK375", crate::res::FONT_EXTRABOLD, 34.0, [255, 255, 255], 30.0, 22.0);
+                px
+            };
+            ((0..N).map(f).collect(), Vec::new(), vec![80; N])
         }
     });
     let doc = Doc::from_frames(ctx, rgba, hi, delays);

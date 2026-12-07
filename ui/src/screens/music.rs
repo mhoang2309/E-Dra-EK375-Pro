@@ -24,9 +24,18 @@ const FILL: Color32 = Color32::from_rgb(0xE3, 0x5A, 0x00);
 const POPUP: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x2B);
 const ROW_HOVER: Color32 = Color32::from_rgb(0x55, 0x55, 0x55);
 
-const ADD_PNG: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/skins/theme1/imgbtn_add.png");
-const DEL_PNG: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/skins/theme1/imgbtn_del.png");
-const EDIT_PNG: &[u8] = include_bytes!("../../../E-Dra EK375Pro Driver/skins/theme1/imgbtn_edit.png");
+#[allow(non_snake_case)]
+fn ADD_PNG() -> &'static [u8] {
+    crate::res::skin("imgbtn_add.png")
+}
+#[allow(non_snake_case)]
+fn DEL_PNG() -> &'static [u8] {
+    crate::res::skin("imgbtn_del.png")
+}
+#[allow(non_snake_case)]
+fn EDIT_PNG() -> &'static [u8] {
+    crate::res::skin("imgbtn_edit.png")
+}
 
 /// Visualisation list: the original's four (spectrum cycle, rainbow, rainbow reverse, colour
 /// wheel), then the gradients, colour cycles, solid colours and the added modes.
@@ -517,7 +526,7 @@ pub fn show(ui: &mut Ui, s: &mut Shared) {
     // the plain background again (a zero-alpha tint is the background), with the icons on top.
     s.tint(&ui.painter().clone(), rect(71.0, 60.0, 219.0, 40.0), 0);
     let spots = [pos2(101.0, 70.0), pos2(151.0, 70.0), pos2(201.0, 70.0)];
-    let sources = [ADD_PNG, DEL_PNG, EDIT_PNG];
+    let sources = [ADD_PNG(), DEL_PNG(), EDIT_PNG()];
     ICONS.with(|cell| {
         let mut icons = cell.borrow_mut();
         if icons.is_empty() {
