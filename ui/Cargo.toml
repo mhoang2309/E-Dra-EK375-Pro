@@ -25,6 +25,10 @@ tray-icon = "0.21"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 
+# Machine's local clock on Unix (`localtime_r`, time zone and DST) for the keyboard clock.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 winresource = "0.1"
 

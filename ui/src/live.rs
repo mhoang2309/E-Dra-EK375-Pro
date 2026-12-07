@@ -371,7 +371,32 @@ fn local_parts() -> (u16, u8, u8, u8, u8, u8) {
     (t.year, t.month as u8, t.day as u8, t.hour as u8, t.minute as u8, t.second as u8)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn local_parts() -> (u16, u8, u8, u8, u8, u8) {
+    // `localtime_r` applies the machine's time zone and daylight saving, like `GetLocalTime` on
+    // Windows. (Reading the raw epoch gave UTC: on a UTC+7 machine the keyboard clock was
+    // 7 hours behind the PC.)
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = secs as libc::time_t;
+    // SAFETY: `now` is a valid `time_t` and `tm` is valid storage for `localtime_r`.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return civil_from_unix(secs);
+        }
+        tm
+    };
+    (
+        (tm.tm_year + 1900) as u16,
+        (tm.tm_mon + 1) as u8,
+        tm.tm_mday as u8,
+        tm.tm_hour as u8,
+        tm.tm_min as u8,
+        tm.tm_sec as u8,
+    )
+}
+
+#[cfg(not(any(windows, unix)))]
 fn local_parts() -> (u16, u8, u8, u8, u8, u8) {
     // No timezone database here: UTC is the best portable fallback.
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());

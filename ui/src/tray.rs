@@ -7,6 +7,10 @@
 //! A hidden window gets no repaints, so the window is shown again with a native call instead of
 //! an egui viewport command, and quitting from the menu first shows the window so the close
 //! goes through the normal egui path.
+//!
+//! On macOS the app menu's "Quit" (Cmd+Q), the Dock menu's "Quit" and "Exit" in the menu-bar
+//! icon's menu all quit for real, so the Dock icon goes away. Only closing the window (X) hides
+//! it; clicking the Dock icon then shows the window again.
 use eframe::egui::{Context, ViewportCommand};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -142,6 +146,8 @@ pub fn install(cc: &eframe::CreationContext<'_>, title: &str, open_label: &str, 
             }
         }));
         native::set_available();
+        #[cfg(target_os = "macos")]
+        native::install_reopen(cc.egui_ctx.clone());
         Some(Tray { _icon: tray })
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -215,8 +221,8 @@ mod native {
 
 #[cfg(target_os = "macos")]
 mod native {
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
+    use objc2::{class, msg_send, sel};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
@@ -253,6 +259,36 @@ mod native {
         let win = window()?;
         let visible: bool = unsafe { msg_send![&*win, isVisible] };
         Some(visible)
+    }
+
+    static CTX: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
+
+    /// `applicationShouldHandleReopen:hasVisibleWindows:` — click on the Dock icon: show the window.
+    extern "C" fn should_reopen(_this: *mut AnyObject, _sel: Sel, _app: *mut AnyObject, _visible: Bool) -> Bool {
+        if let Some(ctx) = CTX.get() {
+            super::show(ctx);
+        }
+        Bool::YES
+    }
+
+    /// Install the reopen handler on the app delegate (winit's) at run time. Quit is left alone:
+    /// NSApplication terminates (Cmd+Q, the Dock's Quit, the app menu), so the Dock icon goes away.
+    pub fn install_reopen(ctx: eframe::egui::Context) {
+        let _ = CTX.set(ctx);
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            if app.is_null() {
+                return;
+            }
+            let delegate: *mut AnyObject = msg_send![&*app, delegate];
+            if delegate.is_null() {
+                eprintln!("[tray] no app delegate; the Dock icon will not reopen the window");
+                return;
+            }
+            let cls = objc2::ffi::object_getClass(delegate) as *mut AnyClass;
+            let reopen: unsafe extern "C-unwind" fn() = std::mem::transmute(should_reopen as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool);
+            objc2::ffi::class_replaceMethod(cls, sel!(applicationShouldHandleReopen:hasVisibleWindows:), reopen, c"B@:@B".as_ptr());
+        }
     }
 
     pub fn show_window() {
