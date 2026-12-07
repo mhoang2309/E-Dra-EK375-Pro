@@ -107,8 +107,14 @@ tools/build-app-mac.sh               # test + build + đóng gói
 tools/build-app-mac.sh --skip-tests  # bỏ qua test
 tools/build-app-mac.sh --install     # đóng gói rồi chép vào /Applications
 ```
-Kết quả: `dist/EK375.app` (mở từ Finder/Launchpad như app bình thường, không hiện Terminal) và
-`dist/EK375-<phiên bản>-macos-<arm64|x86_64>.zip`. App được ký ad-hoc; khi mở bản tải từ máy
+Kết quả:
+- `dist/EK375-<phiên bản>-macos-<arm64|x86_64>.dmg`: **bộ cài**. Mở ra là cửa sổ Finder có EK375
+  và lối tắt Applications, kéo EK375 vào Applications để cài.
+- `dist/EK375.app`: app (mở từ Finder/Launchpad như app bình thường, không hiện Terminal).
+- `dist/EK375-<phiên bản>-macos-<arm64|x86_64>.zip`: app nén.
+
+Lần đầu chạy script, macOS có thể hỏi cho Terminal điều khiển Finder (để sắp xếp cửa sổ dmg);
+từ chối thì dmg vẫn dùng được, chỉ không có ảnh nền và vị trí icon. App được ký ad-hoc; khi mở bản tải từ máy
 khác lần đầu, bấm chuột phải → **Open**. Đèn theo nhạc cần cấp quyền ghi âm thanh hệ thống khi
 macOS hỏi.
 

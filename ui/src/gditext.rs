@@ -4,7 +4,9 @@
 //! the original) and cache the patch as an opaque egui texture drawn 1:1 on whole pixels.
 //! Elsewhere (or if GDI+ fails) egui's own text is used.
 use crate::widgets::skin::Backdrop;
-use eframe::egui::{pos2, vec2, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Vec2};
+#[cfg(windows)]
+use eframe::egui::vec2;
+use eframe::egui::{pos2, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Vec2};
 
 /// Draw `text` anchored at `pos` (like `Painter::text`) over `bd`; returns the covered rect.
 pub fn text(painter: &Painter, pos: Pos2, align: Align2, text: impl AsRef<str>, font: FontId, color: Color32, bd: Backdrop) -> Rect {
